@@ -98,6 +98,16 @@ export function createOpenApiDocument(
       },
       'remoteCapability',
     )
+    .addBearerAuth(
+      {
+        type: 'http',
+        scheme: 'bearer',
+        bearerFormat: 'shared webhook secret',
+        description:
+          'Secreto compartido configurado en DESKTOP_RELEASE_WEBHOOK_SECRET para sincronizar lanzamientos desde CI.',
+      },
+      'desktopReleaseWebhook',
+    )
     .build();
   return SwaggerModule.createDocument(app, openApiConfig);
 }

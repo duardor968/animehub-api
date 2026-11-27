@@ -158,4 +158,61 @@ describe('generated OpenAPI contract', () => {
       expect(response.headers).toHaveProperty('Retry-After');
     }
   });
+
+  it('documents the desktop releases control plane endpoints and schemas', () => {
+    expect(queryNames('/api/v1/desktop/releases/latest')).toEqual(['channel']);
+    expect(
+      document.paths['/api/v1/desktop/releases/latest']?.get?.responses?.[200],
+    ).toMatchObject({
+      content: {
+        'application/json': {
+          schema: { $ref: '#/components/schemas/DesktopReleaseResponseDto' },
+        },
+      },
+    });
+    expect(
+      document.paths['/api/v1/desktop/releases/latest']?.get?.responses?.[404],
+    ).toBeDefined();
+
+    const syncOp = document.paths['/api/v1/desktop/releases/sync']?.post;
+    expect(syncOp?.responses?.[200]).toMatchObject({
+      content: {
+        'application/json': {
+          schema: { $ref: '#/components/schemas/DesktopReleaseResponseDto' },
+        },
+      },
+    });
+    expect(syncOp?.responses?.[401]).toBeDefined();
+    expect(syncOp?.responses?.[503]).toBeDefined();
+    expect(syncOp?.security).toEqual([{ desktopReleaseWebhook: [] }]);
+    expect(document.components?.securitySchemes?.desktopReleaseWebhook).toEqual(
+      expect.objectContaining({
+        type: 'http',
+        scheme: 'bearer',
+      }),
+    );
+
+    const releaseSchema = document.components?.schemas?.DesktopReleaseDto as {
+      required?: string[];
+      properties?: Record<string, object>;
+    };
+    expect(releaseSchema.required).toEqual(
+      expect.arrayContaining([
+        'version',
+        'tag',
+        'channel',
+        'publishedAt',
+        'notes',
+        'releaseUrl',
+        'paused',
+        'minSupportedVersion',
+        'assets',
+        'manifests',
+      ]),
+    );
+    expect(releaseSchema.properties?.minSupportedVersion).toMatchObject({
+      type: 'string',
+      nullable: true,
+    });
+  });
 });

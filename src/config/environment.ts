@@ -1,6 +1,14 @@
 import { z } from 'zod';
 
 const optionalUrl = z.union([z.literal(''), z.url()]).optional();
+const optionalHttpsUrl = z
+  .union([
+    z.literal(''),
+    z.url().refine((value) => value.startsWith('https://'), {
+      message: 'Must be an HTTPS URL',
+    }),
+  ])
+  .optional();
 
 const environmentSchema = z.object({
   NODE_ENV: z
@@ -27,6 +35,18 @@ const environmentSchema = z.object({
   MEDIA_S3_SECRET_ACCESS_KEY: z.string().optional(),
   MEDIA_S3_BUCKET: z.string().optional(),
   MEDIA_PUBLIC_URL: optionalUrl,
+  DESKTOP_GITHUB_REPO: z.preprocess(
+    (value) =>
+      typeof value === 'string' && value.trim() === '' ? undefined : value,
+    z
+      .string()
+      .trim()
+      .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/)
+      .default('duardor968/animehub-desktop'),
+  ),
+  DESKTOP_GITHUB_TOKEN: z.string().optional(),
+  DESKTOP_RELEASE_WEBHOOK_SECRET: z.string().optional(),
+  DESKTOP_MIRROR_BASE_URL: optionalHttpsUrl,
   LOG_LEVEL: z
     .enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'])
     .default('info'),

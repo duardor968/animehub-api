@@ -402,3 +402,18 @@ model RemoteRequest {
   @@index([deviceId, status, createdAt])
   @@index([sessionId, createdAt])
 }
+
+model DesktopRelease {
+  channel             String   @id
+  version             String
+  tag                 String
+  publishedAt         DateTime
+  notes               String
+  releaseUrl          String
+  paused              Boolean  @default(false)
+  minSupportedVersion String?
+  assets              Json
+  manifests           Json
+  syncedAt            DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+}

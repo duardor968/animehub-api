@@ -3,6 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { AnimeModule } from './anime/anime.module';
 import { CatalogModule } from './catalog/catalog.module';
 import { validateEnvironment } from './config/environment';
+import { DesktopModule } from './desktop/desktop.module';
 import { DownloadsModule } from './downloads/downloads.module';
 import { HealthModule } from './health/health.module';
 import { HomeModule } from './home/home.module';
@@ -20,6 +21,7 @@ import { SitemapModule } from './sitemap/sitemap.module';
       validate: validateEnvironment,
     }),
     PrismaModule,
+    DesktopModule,
     RemoteModule,
     HealthModule,
     ProjectionModule,
