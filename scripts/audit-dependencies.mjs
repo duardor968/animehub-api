@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const blockingSeverities = new Set(['high', 'critical']);
-const severities = new Set(['info', 'low', 'moderate', 'high', 'critical']);
+const lowerSeverities = new Set(['info', 'low', 'moderate']);
+const severities = new Set([...lowerSeverities, ...blockingSeverities]);
 
 export function parseAudit(result, scope) {
   if (result.error || ![0, 1].includes(result.status)) {
@@ -56,14 +57,29 @@ export function parseAudit(result, scope) {
       `${scope} audit failed without a high/critical advisory report.`,
     );
   }
-  const reported = Object.values(document.metadata.vulnerabilities).reduce(
-    (total, count) => total + count,
+  // pnpm --audit-level high omits info/low/moderate entries from advisories
+  // while still counting them in metadata.vulnerabilities. Compare high and
+  // critical separately so filtered lower-severity findings are never
+  // misreported as pnpm-workspace.yaml audit.ignore exclusions.
+  const reportedBlocking = [...blockingSeverities].reduce(
+    (total, severity) => total + document.metadata.vulnerabilities[severity],
     0,
   );
+  const presentBlocking = advisories.filter((advisory) =>
+    blockingSeverities.has(advisory.severity),
+  ).length;
+  const reportedLower = [...lowerSeverities].reduce(
+    (total, severity) => total + document.metadata.vulnerabilities[severity],
+    0,
+  );
+  const presentLower = advisories.filter((advisory) =>
+    lowerSeverities.has(advisory.severity),
+  ).length;
   return {
     scope,
     advisories,
-    configuredExclusions: Math.max(0, reported - advisories.length),
+    configuredExclusions: Math.max(0, reportedBlocking - presentBlocking),
+    filteredLowerSeverity: Math.max(0, reportedLower - presentLower),
   };
 }
 
@@ -123,8 +139,11 @@ export function main(run = runAudit) {
     try {
       const report = parseAudit(run(production), scope);
       reports[production ? 'production' : 'all'] = report;
+      const lowerSuffix = report.filteredLowerSeverity
+        ? ` (${report.filteredLowerSeverity} lower-severity omitted by --audit-level high)`
+        : '';
       console.log(
-        `${scope}: ${report.advisories.length} reported advisory/advisories.`,
+        `${scope}: ${report.advisories.length} reported advisory/advisories${lowerSuffix}.`,
       );
       if (report.configuredExclusions) {
         annotation(

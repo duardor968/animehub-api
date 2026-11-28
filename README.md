@@ -21,11 +21,10 @@ Los trabajos de descarga resuelven enlaces. La transferencia de archivos la real
 
 ## Arranque local
 
-Necesitas Node.js 24, pnpm 12.10.1 y una base PostgreSQL de desarrollo. CI usa PostgreSQL 18. Ejecuta los comandos desde la raíz de este repositorio.
+Necesitas Node.js 26 LTS, pnpm 12.23.0 y una base PostgreSQL de desarrollo. CI usa PostgreSQL 18. Ejecuta los comandos desde la raíz de este repositorio.
 
 ```sh
-corepack enable
-corepack prepare pnpm@12.10.1 --activate
+npm install -g pnpm@12.23.0
 pnpm install --frozen-lockfile
 ```
 
@@ -48,24 +47,28 @@ Swagger queda en `http://localhost:8000/docs` y el contrato en `http://localhost
 
 ### Configuración
 
-| Variable                     | Para qué sirve                                                                              |
-| ---------------------------- | ------------------------------------------------------------------------------------------- |
-| `DATABASE_URL`               | Conexión a PostgreSQL, incluida la persistencia de los trabajos.                            |
-| `PORT`                       | Puerto HTTP; por defecto, `8000`.                                                           |
-| `HOST`                       | Dirección de escucha: `127.0.0.1` en el ejemplo local; por defecto, `0.0.0.0`.              |
-| `CORS_ORIGINS`               | Orígenes permitidos, separados por comas. En local: `http://localhost:3000`.                |
-| `ANIMEAV1_BASE_URL`          | Origen de la fuente; por defecto, `https://animeav1.com`.                                   |
-| `SOURCE_USER_AGENT`          | Identificación de las solicitudes a la fuente.                                              |
-| `JOBS_ENABLED`               | Activa los trabajadores y refrescos programados. Déjalo en `true` para usar los lotes.      |
-| `TRUST_PROXY`                | Proxies fiables para `X-Forwarded-For` (`true`, saltos o IP/CIDR); si falta, ninguno.       |
-| `RATE_LIMIT_MAX`             | Solicitudes por minuto y cliente; por defecto, `120`.                                       |
-| `LOG_LEVEL`                  | Nivel de los logs; por defecto, `info`.                                                     |
-| `MEDIA_S3_ENDPOINT`          | Endpoint S3 del almacenamiento de imágenes. Supabase: `https://<host>/storage/v1/s3`.       |
-| `MEDIA_S3_REGION`            | Región con la que se firman las solicitudes S3; con Supabase, `us-east-1`.                  |
-| `MEDIA_S3_ACCESS_KEY_ID`     | Clave de acceso S3.                                                                         |
-| `MEDIA_S3_SECRET_ACCESS_KEY` | Secreto de esa clave.                                                                       |
-| `MEDIA_S3_BUCKET`            | Bucket de las copias WebP, de lectura pública: `animehub-media`.                            |
-| `MEDIA_PUBLIC_URL`           | URL pública del bucket. Supabase: `https://<host>/storage/v1/object/public/animehub-media`. |
+| Variable                         | Para qué sirve                                                                                   |
+| -------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `DATABASE_URL`                   | Conexión a PostgreSQL, incluida la persistencia de los trabajos.                                 |
+| `PORT`                           | Puerto HTTP; por defecto, `8000`.                                                                |
+| `HOST`                           | Dirección de escucha: `127.0.0.1` en el ejemplo local; por defecto, `0.0.0.0`.                   |
+| `CORS_ORIGINS`                   | Orígenes permitidos, separados por comas. En local: `http://localhost:3000`.                     |
+| `ANIMEAV1_BASE_URL`              | Origen de la fuente; por defecto, `https://animeav1.com`.                                        |
+| `SOURCE_USER_AGENT`              | Identificación de las solicitudes a la fuente.                                                   |
+| `JOBS_ENABLED`                   | Activa los trabajadores y refrescos programados. Déjalo en `true` para usar los lotes.           |
+| `TRUST_PROXY`                    | Proxies fiables para `X-Forwarded-For` (`true`, saltos o IP/CIDR); si falta, ninguno.            |
+| `RATE_LIMIT_MAX`                 | Solicitudes por minuto y cliente; por defecto, `120`.                                            |
+| `LOG_LEVEL`                      | Nivel de los logs; por defecto, `info`.                                                          |
+| `MEDIA_S3_ENDPOINT`              | Endpoint S3 del almacenamiento de imágenes. Supabase: `https://<host>/storage/v1/s3`.            |
+| `MEDIA_S3_REGION`                | Región con la que se firman las solicitudes S3; con Supabase, `us-east-1`.                       |
+| `MEDIA_S3_ACCESS_KEY_ID`         | Clave de acceso S3.                                                                              |
+| `MEDIA_S3_SECRET_ACCESS_KEY`     | Secreto de esa clave.                                                                            |
+| `MEDIA_S3_BUCKET`                | Bucket de las copias WebP, de lectura pública: `animehub-media`.                                 |
+| `MEDIA_PUBLIC_URL`               | URL pública del bucket. Supabase: `https://<host>/storage/v1/object/public/animehub-media`.      |
+| `DESKTOP_GITHUB_REPO`            | Repositorio de GitHub del cliente de escritorio; por defecto, `duardor968/animehub-desktop`.     |
+| `DESKTOP_GITHUB_TOKEN`           | Token opcional de GitHub para consultar lanzamientos sin depender del cupo anónimo.              |
+| `DESKTOP_RELEASE_WEBHOOK_SECRET` | Secreto Bearer que autoriza `POST /desktop/releases/sync` desde CI tras publicar un lanzamiento. |
+| `DESKTOP_MIRROR_BASE_URL`        | URL HTTPS opcional del espejo de artefactos de escritorio que se antepone a GitHub.              |
 
 Mantén `.env` fuera de Git. La Web no necesita conocer `DATABASE_URL`.
 
@@ -99,15 +102,17 @@ El primer comando actualiza el archivo. El segundo vuelve a generarlo y falla si
 
 Las rutas de negocio están bajo `/api/v1`:
 
-| Recurso                | Rutas principales                                                        |
-| ---------------------- | ------------------------------------------------------------------------ |
-| Descubrimiento         | `GET /home`, `GET /catalog`, `GET /catalog/suggestions`, `GET /schedule` |
-| Anime y episodios      | `GET /anime/:slug`, `GET /anime/:slug/episodes`                          |
-| Enlaces de un episodio | `POST /anime/:slug/downloads/resolve`                                    |
-| Lotes                  | `POST /anime/:slug/download-jobs`, `GET /download-jobs/:id`              |
-| Control de trabajos    | `POST /download-jobs/:id/retry`, `POST /download-jobs/:id/cancel`        |
-| Salud                  | `GET /health/live`, `GET /health/ready`                                  |
-| Sitemap                | `GET /sitemap/anime`                                                     |
+| Recurso                | Rutas principales                                                                     |
+| ---------------------- | ------------------------------------------------------------------------------------- |
+| Descubrimiento         | `GET /home`, `GET /catalog`, `GET /catalog/suggestions`, `GET /schedule`              |
+| Anime y episodios      | `GET /anime/:slug`, `GET /anime/:slug/episodes`                                       |
+| Enlaces de un episodio | `POST /anime/:slug/downloads/resolve`                                                 |
+| Lotes                  | `POST /anime/:slug/download-jobs`, `GET /download-jobs/:id`                           |
+| Control de trabajos    | `POST /download-jobs/:id/retry`, `POST /download-jobs/:id/cancel`                     |
+| Salud                  | `GET /health/live`, `GET /health/ready`                                               |
+| Sitemap                | `GET /sitemap/anime`                                                                  |
+| Escritorio remoto      | `/remote/*` (emparejamiento, dispositivos, solicitudes, bandeja del PC y eventos SSE) |
+| Lanzamientos Desktop   | `/desktop/releases/*` (`GET /desktop/releases/latest`, `POST /desktop/releases/sync`) |
 
 Las respuestas de negocio usan `data` y, cuando corresponde, `meta`; los errores siguen Problem Details. Consultar o modificar un trabajo exige el token de capacidad que devuelve su creación. Es un token temporal del trabajo, no una sesión de usuario, y debe tratarse como un secreto. Para no perder ese token si se corta la respuesta, envía `Idempotency-Key` al crear el trabajo: repetir la solicitud con la misma clave y el mismo cuerpo devuelve el mismo trabajo con un token nuevo, en lugar de crear otro.
 
