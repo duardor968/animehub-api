@@ -4,3 +4,7 @@ allowBuilds:
   '@prisma/engines': true
   '@scarf/scarf': false
   prisma: true
+
+overrides:
+  effect: 3.22.6
+  cross-spawn: 7.1.2
