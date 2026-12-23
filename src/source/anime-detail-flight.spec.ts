@@ -648,8 +648,8 @@ describe('AnimeDetailFlight failure memory and cooldown', () => {
       },
       episode: {
         findMany: vi.fn().mockResolvedValue([]),
-        count: vi.fn().mockResolvedValue(0),
         aggregate: vi.fn().mockResolvedValue({
+          _count: { _all: 0 },
           _min: { number: null },
           _max: { number: null },
         }),

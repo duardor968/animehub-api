@@ -142,22 +142,24 @@ export class AnimeService implements OnModuleDestroy {
       this.refreshInBackground(slug, 'expired episodes');
     }
     const perPage = 50;
-    const [episodes, totalRecords, bounds] = await Promise.all([
+    const [episodes, bounds] = await Promise.all([
       this.prisma.episode.findMany({
         where: { animeId: anime.id },
         orderBy: { number: 'asc' },
         skip: (page - 1) * perPage,
         take: perPage,
       }),
-      this.prisma.episode.count({ where: { animeId: anime.id } }),
-      // Bounds span every episode of the anime, not just this page, so clients
-      // can default ranges correctly (movies are often a single episode 0).
+      // The count and the bounds in one query. Bounds span every episode of
+      // the anime, not just this page, so clients can default ranges
+      // correctly (movies are often a single episode 0).
       this.prisma.episode.aggregate({
         where: { animeId: anime.id },
+        _count: { _all: true },
         _min: { number: true },
         _max: { number: true },
       }),
     ]);
+    const totalRecords = bounds._count._all;
     // Without a detail, no stored episode means nobody knows them yet, not
     // that there are none.
     if (!anime.detailFetchedAt && totalRecords === 0) throw unavailable();

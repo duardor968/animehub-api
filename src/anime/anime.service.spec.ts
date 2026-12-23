@@ -115,10 +115,10 @@ function createHarness(options: HarnessOptions = {}) {
     },
     episode: {
       findMany: vi.fn(() => Promise.resolve(episodes)),
-      count: vi.fn(() => Promise.resolve(episodes.length)),
       aggregate: vi.fn(() => {
         const numbers = episodes.map((episode) => episode.number);
         return Promise.resolve({
+          _count: { _all: episodes.length },
           _min: { number: numbers.length ? Math.min(...numbers) : null },
           _max: { number: numbers.length ? Math.max(...numbers) : null },
         });
@@ -350,9 +350,17 @@ describe('AnimeService episode bounds', () => {
     const response = await service.getEpisodes('airing-show', 3);
 
     expect(response.data).toEqual([]);
-    expect(response.meta).toMatchObject({ firstNumber: 1, lastNumber: 120 });
+    expect(response.meta).toMatchObject({
+      firstNumber: 1,
+      lastNumber: 120,
+      totalRecords: 4,
+      totalPages: 1,
+    });
+    // The count comes with the bounds, in one query.
+    expect(prisma.episode.aggregate).toHaveBeenCalledOnce();
     expect(prisma.episode.aggregate).toHaveBeenCalledWith({
       where: { animeId: 'db-anime' },
+      _count: { _all: true },
       _min: { number: true },
       _max: { number: true },
     });
