@@ -47,11 +47,11 @@ describe.skipIf(!testUrl)(
     const versions = async () =>
       (
         await admin.query<{ row: string; xmin: string }>(
-          `SELECT 'anime:' || "sourceId" AS row, xmin::text FROM "${schema}"."Anime"
+          `SELECT * FROM (SELECT 'anime:' || "sourceId" AS row, xmin::text FROM "${schema}"."Anime"
            UNION ALL SELECT 'genre-link:' || "animeId" || ':' || "genreId", xmin::text FROM "${schema}"."AnimeGenre"
            UNION ALL SELECT 'genre:' || "slug", xmin::text FROM "${schema}"."Genre"
            UNION ALL SELECT 'category:' || "slug", xmin::text FROM "${schema}"."Category"
-           ORDER BY 1 COLLATE "C"`,
+           ) AS versions ORDER BY row COLLATE "C"`,
         )
       ).rows;
     const reopen = () =>

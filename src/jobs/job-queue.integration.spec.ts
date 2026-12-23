@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
+import { vi } from 'vitest';
 import { JobQueue } from './job-queue';
 
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -11,6 +12,8 @@ describe.skipIf(!testUrl)('job queue PostgreSQL integration', () => {
   let queue: JobQueue;
 
   beforeAll(() => {
+    // ConfigService reads the environment first; CI runs with jobs off.
+    vi.stubEnv('JOBS_ENABLED', 'true');
     admin = new Pool({ connectionString: testUrl });
     const url = new URL(testUrl!);
     url.searchParams.set('schema', schema);
@@ -18,6 +21,7 @@ describe.skipIf(!testUrl)('job queue PostgreSQL integration', () => {
   });
 
   afterAll(async () => {
+    vi.unstubAllEnvs();
     await queue?.onModuleDestroy();
     if (admin) {
       await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
