@@ -793,4 +793,76 @@ describe('DesktopService sync & cache behavior', () => {
     });
     expect(h.prisma.desktopRelease.upsert).toHaveBeenCalledTimes(1);
   });
+
+  it('does not store GitHub ETag when an expected manifest has envelope === null so the next sync repairs it', async () => {
+    vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    const release = makeReleasePayload({
+      assets: [
+        {
+          name: 'update-win64.json',
+          size: 32,
+          browser_download_url:
+            'https://github.com/duardor968/animehub-desktop/releases/download/v0.5.0/update-win64.json',
+        },
+      ],
+    });
+    const validEnvelope = { schemaVersion: 1, payload: { version: '0.5.0' } };
+    let manifestCall = 0;
+    let releaseCall = 0;
+    const fetchMock = vi.fn<
+      (input: string | URL, init?: RequestInit) => Promise<Response>
+    >((input) => {
+      const url = String(input);
+      if (url.endsWith('/releases/latest')) {
+        releaseCall += 1;
+        if (releaseCall <= 2) {
+          return Promise.resolve(
+            new Response(JSON.stringify(release), {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                etag: 'W/"release-v0.5.0"',
+              },
+            }),
+          );
+        }
+        return Promise.resolve(
+          new Response(null, {
+            status: 304,
+            headers: { etag: 'W/"release-v0.5.0"' },
+          }),
+        );
+      }
+      manifestCall += 1;
+      return Promise.resolve(
+        textResponse(
+          manifestCall === 1 ? '{broken-json' : JSON.stringify(validEnvelope),
+        ),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const h = createHarness();
+    const first = await h.service.syncLatestRelease('stable');
+    expect(first.data.manifests.win64?.envelope).toBeNull();
+
+    // Second sync must NOT send If-None-Match because first sync had a null envelope.
+    const second = await h.service.syncLatestRelease('stable');
+    expect(second.data.manifests.win64?.envelope).toEqual(validEnvelope);
+    const releaseHeaders = fetchMock.mock.calls
+      .filter(([url]) => String(url).endsWith('/releases/latest'))
+      .map(([, init]) => init?.headers);
+    expect(releaseHeaders[0]).not.toHaveProperty('If-None-Match');
+    expect(releaseHeaders[1]).not.toHaveProperty('If-None-Match');
+
+    // Third sync sends the stored ETag now that manifests are complete.
+    const third = await h.service.syncLatestRelease('stable');
+    expect(third.data.manifests.win64?.envelope).toEqual(validEnvelope);
+    const thirdReleaseHeaders = fetchMock.mock.calls
+      .filter(([url]) => String(url).endsWith('/releases/latest'))
+      .at(-1)?.[1]?.headers;
+    expect(thirdReleaseHeaders).toMatchObject({
+      'If-None-Match': 'W/"release-v0.5.0"',
+    });
+  });
 });

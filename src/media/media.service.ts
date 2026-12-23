@@ -254,6 +254,14 @@ export class MediaService implements OnModuleInit {
               widths: row.widths,
               checkedAt: row.checkedAt,
             });
+          } else if (row.status === MediaAssetStatus.MISSING) {
+            this.readyCache.set(row.sourceUrl, {
+              sourceUrl: row.sourceUrl,
+              status: MediaAssetStatus.MISSING,
+              version: null,
+              widths: [],
+              checkedAt: row.checkedAt,
+            });
           }
         }
       } catch (error) {
@@ -380,7 +388,20 @@ export class MediaService implements OnModuleInit {
           ...(asset?.status === MediaAssetStatus.READY ? {} : { status }),
         },
       });
-      this.syncReadyCache(sourceUrl, asset, checkedAt);
+      if (
+        asset?.status !== MediaAssetStatus.READY &&
+        status === MediaAssetStatus.MISSING
+      ) {
+        this.readyCache.set(sourceUrl, {
+          sourceUrl,
+          status: MediaAssetStatus.MISSING,
+          version: null,
+          widths: [],
+          checkedAt,
+        });
+      } else {
+        this.syncReadyCache(sourceUrl, asset, checkedAt);
+      }
       this.logger.warn(`Image ${sourceUrl} not converted: ${String(error)}`);
       // Anything else is transient: pg-boss retries it with backoff.
       if (!(error instanceof UnusableSourceError)) throw error;

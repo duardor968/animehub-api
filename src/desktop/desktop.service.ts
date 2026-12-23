@@ -431,7 +431,10 @@ export class DesktopService {
       },
     });
 
-    if (etag) {
+    const hasIncompleteManifest =
+      (manifests.win64 !== null && manifests.win64.envelope === null) ||
+      (manifests.linuxX64 !== null && manifests.linuxX64.envelope === null);
+    if (etag && !hasIncompleteManifest) {
       this.githubReleaseEtags.set(etagKey, etag);
     } else {
       this.githubReleaseEtags.delete(etagKey);

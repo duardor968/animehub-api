@@ -296,6 +296,43 @@ describe('MediaService.localize', () => {
     expect(cache.get('c')?.sourceUrl).toBe('c');
   });
 
+  it('caches MISSING rows with checkedAt so a second localize does not hit the DB', async () => {
+    const h = harness();
+    await h.service.onModuleInit();
+    const now = new Date();
+    h.prisma.mediaAsset.findMany.mockResolvedValue([
+      {
+        sourceUrl: `${CDN}/covers/42.jpg`,
+        status: MediaAssetStatus.READY,
+        version: 'v1',
+        widths: [225],
+        checkedAt: now,
+      },
+      {
+        sourceUrl: `${CDN}/backdrops/42.jpg`,
+        status: MediaAssetStatus.MISSING,
+        version: null,
+        widths: [],
+        checkedAt: now,
+      },
+      {
+        sourceUrl: `${CDN}/screenshots/42/12.5.jpg`,
+        status: MediaAssetStatus.READY,
+        version: 'v1',
+        widths: [640],
+        checkedAt: now,
+      },
+    ]);
+
+    const first = await h.service.localize(response());
+    const second = await h.service.localize(response());
+
+    expect(h.prisma.mediaAsset.findMany).toHaveBeenCalledTimes(1);
+    expect(first.data[0].anime.backdropUrl).toBeNull();
+    expect(second.data[0].anime.backdropUrl).toBeNull();
+    expect(h.boss.insert).not.toHaveBeenCalled();
+  });
+
   it('ignores URLs that are not source images', async () => {
     const h = harness();
     await h.service.onModuleInit();
