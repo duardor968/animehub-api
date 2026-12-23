@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import pLimit from 'p-limit';
 import { AnimeResponseDto, EpisodePageResponseDto } from '../common/contracts';
+import { partialIf } from '../common/http-cache';
 import { serializeDetail, serializeEpisode } from '../common/serializers';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -94,14 +95,14 @@ export class AnimeService implements OnModuleDestroy {
         this.backfillDetail(target.slug);
       }
     }
-    return {
+    return partialIf(!anime.detailFetchedAt, {
       data: serializeDetail(anime),
       meta: {
         fetchedAt: (anime.detailFetchedAt ?? anime.lastFetchedAt).toISOString(),
         nextRefreshAt: anime.nextRefreshAt.toISOString(),
-        stale: anime.nextRefreshAt <= new Date(),
+        stale: !anime.detailFetchedAt || anime.nextRefreshAt <= new Date(),
       },
-    };
+    });
   }
 
   async getEpisodes(
@@ -164,7 +165,7 @@ export class AnimeService implements OnModuleDestroy {
     // Without a detail, no stored episode means nobody knows them yet, not
     // that there are none.
     if (!anime.detailFetchedAt && totalRecords === 0) throw unavailable();
-    return {
+    return partialIf(!anime.detailFetchedAt, {
       data: episodes.map(serializeEpisode),
       meta: {
         page,
@@ -174,7 +175,7 @@ export class AnimeService implements OnModuleDestroy {
         firstNumber: bounds._min.number ?? null,
         lastNumber: bounds._max.number ?? null,
       },
-    };
+    });
   }
 
   async ensureAnime(

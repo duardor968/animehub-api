@@ -5,9 +5,16 @@ import type {
   FastifyRequest,
   RouteOptions,
 } from 'fastify';
+import type { DesktopReleaseResponseDto } from '../desktop/desktop.dto';
 
-/** Picks the Cache-Control of a successful response from its body and request. */
-export type CachePolicy = (body: unknown, request: FastifyRequest) => string;
+/**
+ * Picks the Cache-Control of a successful response from its body and request;
+ * null when the answer lacks something and must not be kept.
+ */
+export type CachePolicy = (
+  body: unknown,
+  request: FastifyRequest,
+) => string | null;
 
 declare module 'fastify' {
   interface FastifyContextConfig {
@@ -16,6 +23,35 @@ declare module 'fastify' {
     /** Route-level options of @fastify/cors, merged over its global ones. */
     cors?: { origin: string };
   }
+}
+
+/** Every response leaves with it unless a public policy replaces it. */
+export const API_CACHE_CONTROL = 'private, no-store, max-age=0';
+
+/**
+ * What belongs to the visitor who asked, not to the answer: a shared cache
+ * would hand it to everyone else.
+ */
+const VISITOR_HEADERS = [
+  'X-RateLimit-Limit',
+  'X-RateLimit-Remaining',
+  'X-RateLimit-Reset',
+  'X-Request-Id',
+];
+
+const PARTIAL = Symbol('partial answer');
+
+/**
+ * Marks an answer that lacks data the API does not have yet, or that replaces
+ * one it could not read: it is served, but never cached. The mark survives
+ * spreading the response and is not serialized.
+ */
+export function partialIf<T extends object>(partial: boolean, response: T): T {
+  return partial ? { ...response, [PARTIAL]: true } : response;
+}
+
+function isPartial(body: unknown): boolean {
+  return typeof body === 'object' && body !== null && PARTIAL in body;
 }
 
 /**
@@ -53,17 +89,43 @@ function animePolicy(body: unknown): string {
     : PUBLIC_CACHE_CONTROL.changingAnime;
 }
 
-function catalogPolicy(_body: unknown, request: FastifyRequest): string {
+function catalogPolicy(body: unknown, request: FastifyRequest): string | null {
   const { search } = request.query as { search?: unknown };
-  return typeof search === 'string' && search.trim()
-    ? PUBLIC_CACHE_CONTROL.search
+  if (typeof search === 'string' && search.trim()) {
+    return PUBLIC_CACHE_CONTROL.search;
+  }
+  // Before the first complete pass the listing holds only the anime other
+  // pages happened to store; CatalogService then reports a zero lifetime.
+  const { meta } = body as {
+    meta: { fetchedAt: string; nextRefreshAt: string };
+  };
+  return meta.fetchedAt === meta.nextRefreshAt
+    ? null
     : PUBLIC_CACHE_CONTROL.catalog;
+}
+
+function desktopReleasePolicy(body: unknown): string | null {
+  const { manifests } = (body as DesktopReleaseResponseDto).data;
+  // A null envelope is a signed manifest that could not be downloaded: the
+  // client cannot update until the next sync fills it in.
+  return [manifests.win64, manifests.linuxX64].some(
+    (entry) => entry?.envelope === null,
+  )
+    ? null
+    : PUBLIC_CACHE_CONTROL.desktopRelease;
+}
+
+function sitemapPolicy(body: unknown): string | null {
+  // Nothing stored yet: an empty sitemap must not last a day.
+  return (body as { data: unknown[] }).data.length
+    ? PUBLIC_CACHE_CONTROL.sitemap
+    : null;
 }
 
 /**
  * The public GET routes, by their full Fastify route URL. Any other route keeps
- * the API-wide `no-store` (NoStoreInterceptor) and the configured CORS origins:
- * a route missing here fails closed.
+ * the API-wide `no-store` and the configured CORS origins: a route missing here
+ * fails closed.
  */
 export const PUBLIC_ROUTES: Readonly<Record<string, CachePolicy>> = {
   '/api/v1/home': fixed(PUBLIC_CACHE_CONTROL.home),
@@ -73,8 +135,8 @@ export const PUBLIC_ROUTES: Readonly<Record<string, CachePolicy>> = {
   '/api/v1/anime/:slug/episodes': fixed(PUBLIC_CACHE_CONTROL.changingAnime),
   '/api/v1/catalog': catalogPolicy,
   '/api/v1/catalog/suggestions': fixed(PUBLIC_CACHE_CONTROL.search),
-  '/api/v1/desktop/releases/latest': fixed(PUBLIC_CACHE_CONTROL.desktopRelease),
-  '/api/v1/sitemap/anime': fixed(PUBLIC_CACHE_CONTROL.sitemap),
+  '/api/v1/desktop/releases/latest': desktopReleasePolicy,
+  '/api/v1/sitemap/anime': sitemapPolicy,
 };
 
 /** Weak validator of a serialized body: it changes whenever a byte does. */
@@ -106,8 +168,11 @@ function isReadMethod(method: RouteOptions['method']): boolean {
 /**
  * Public GET routes: `Access-Control-Allow-Origin: *` without `Vary: Origin`
  * (one cached copy for every site), their Cache-Control and a weak ETag, with
- * `304 Not Modified` when If-None-Match matches. Registered before the routes,
- * and before compression so that the ETag hashes the uncompressed body.
+ * `304 Not Modified` when If-None-Match matches, and nothing of the visitor
+ * who asked. Every other answer is `no-store`; the adapter already sets it on
+ * those that end before these hooks (see createFastifyAdapter). Registered
+ * before the routes, and before compression so that the ETag hashes the
+ * uncompressed body.
  */
 export function registerHttpCache(fastify: FastifyInstance): void {
   fastify.addHook('onRoute', (route) => {
@@ -126,10 +191,12 @@ export function registerHttpCache(fastify: FastifyInstance): void {
     'preSerialization',
     (request: FastifyRequest, reply: FastifyReply, payload: unknown, done) => {
       const policy = request.routeOptions.config.publicCache;
-      // Errors keep no-store: a cache must never keep a 404 or a 503.
-      if (policy && reply.statusCode === 200) {
-        reply.header('Cache-Control', policy(payload, request));
-      }
+      // Errors and partial answers keep no-store.
+      const cacheControl =
+        policy && reply.statusCode === 200 && !isPartial(payload)
+          ? policy(payload, request)
+          : null;
+      if (cacheControl) reply.header('Cache-Control', cacheControl);
       done(null, payload);
     },
   );
@@ -143,9 +210,13 @@ export function registerHttpCache(fastify: FastifyInstance): void {
         !String(reply.getHeader('Cache-Control')).startsWith('public') ||
         (typeof payload !== 'string' && !Buffer.isBuffer(payload))
       ) {
+        // Also undoes a public policy when serializing then failed, and the
+        // `public, max-age=0` of the docs' static files.
+        reply.header('Cache-Control', API_CACHE_CONTROL);
         done(null, payload);
         return;
       }
+      for (const name of VISITOR_HEADERS) reply.removeHeader(name);
       const etag = weakEtag(payload);
       reply.header('ETag', etag);
       // The body may be compressed for this request and not for another; a

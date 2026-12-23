@@ -6,7 +6,6 @@ import compress from '@fastify/compress';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
 import { registerHttpCache } from './common/http-cache';
-import { NoStoreInterceptor } from './common/no-store.interceptor';
 import { ProblemDetailsFilter } from './common/problem-details.filter';
 import { isLivenessCheck } from './fastify-adapter';
 
@@ -40,9 +39,9 @@ export async function configureApp(app: NestFastifyApplication) {
   );
   app.useGlobalFilters(new ProblemDetailsFilter());
   // Capability-protected and mutable routes must never be retained by a
-  // browser, reverse proxy or shared cache: no-store is the default, and only
-  // the public GET routes listed in PUBLIC_ROUTES replace it (registerHttpCache).
-  app.useGlobalInterceptors(new NoStoreInterceptor());
+  // browser, reverse proxy or shared cache: no-store is the default
+  // (createFastifyAdapter), and only the complete answers of the public GET
+  // routes listed in PUBLIC_ROUTES replace it.
   registerHttpCache(app.getHttpAdapter().getInstance());
   // JSON above 1 KB leaves compressed. Server-sent events are written to the
   // raw response and text/event-stream is not compressible for the plugin, so
@@ -86,7 +85,7 @@ export function createOpenApiDocument(
   const openApiConfig = new DocumentBuilder()
     .setTitle('AnimeHub API')
     .setDescription(
-      'Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; el resto de rutas responde no-store.',
+      'Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; las respuestas incompletas, los errores y el resto de rutas llevan no-store.',
     )
     .setVersion('1.0.0')
     .addServer('https://animehub-api.duardo.dev', 'Producción')

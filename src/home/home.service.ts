@@ -7,6 +7,7 @@ import {
 import { randomUUID } from 'node:crypto';
 import { SnapshotKind } from '../generated/prisma/enums';
 import { HomeResponseDto } from '../common/contracts';
+import { partialIf } from '../common/http-cache';
 import {
   serializeAnime,
   serializeEpisode,
@@ -59,10 +60,10 @@ export class HomeService implements OnModuleDestroy {
       } catch {
         if (this.lastGood) {
           outcome = 'memory-stale';
-          return {
+          return partialIf(true, {
             ...this.lastGood,
             meta: { ...this.lastGood.meta, stale: true },
-          };
+          });
         }
         throw new ServiceUnavailableException('Home data is unavailable.');
       }
@@ -113,7 +114,11 @@ export class HomeService implements OnModuleDestroy {
       };
       this.lastGood = response;
       outcome = response.meta.stale ? 'stale' : 'fresh';
-      return response;
+      const { featured, recentEpisodes, recentAnime } = response.data;
+      return partialIf(
+        !featured.length || !recentEpisodes.length || !recentAnime.length,
+        response,
+      );
     } finally {
       this.logger.log({
         event: 'home.read',

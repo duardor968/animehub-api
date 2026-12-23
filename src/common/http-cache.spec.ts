@@ -14,7 +14,11 @@ import { DownloadJobsController } from '../downloads/download-jobs.controller';
 import { DownloadJobsService } from '../downloads/download-jobs.service';
 import { DownloadController } from '../downloads/download.controller';
 import { DownloadResolverService } from '../downloads/download-resolver.service';
-import { createFastifyAdapter, isLivenessCheck } from '../fastify-adapter';
+import {
+  createFastifyAdapter,
+  isLivenessCheck,
+  MAX_ROUTE_PARAM_LENGTH,
+} from '../fastify-adapter';
 import { HealthController } from '../health/health.controller';
 import { HealthService } from '../health/health.service';
 import { HomeController } from '../home/home.controller';
@@ -26,12 +30,13 @@ import { ScheduleService } from '../schedule/schedule.service';
 import { SitemapController } from '../sitemap/sitemap.controller';
 import { SitemapService } from '../sitemap/sitemap.service';
 import {
+  API_CACHE_CONTROL,
   matchesIfNoneMatch,
+  partialIf,
   PUBLIC_CACHE_CONTROL,
   PUBLIC_ROUTES,
   weakEtag,
 } from './http-cache';
-import { API_CACHE_CONTROL } from './no-store.interceptor';
 
 const configuredOrigin = 'http://localhost:3000';
 const otherOrigin = 'https://elsewhere.example';
@@ -58,10 +63,16 @@ const state = {
   title: 'One Piece',
   status: 'AIRING',
   stale: false,
+  partial: false,
+  // Whether the catalog pass ran, a manifest was embedded and an anime stored.
+  catalogPass: true,
+  envelope: {} as object | null,
+  stored: true,
 };
+const complete = { ...state };
 
 function animeResponse() {
-  return {
+  return partialIf(state.partial, {
     data: {
       ...summary('one-piece', state.title),
       status: state.status,
@@ -81,7 +92,7 @@ function animeResponse() {
       nextRefreshAt: '2026-12-01T00:15:00.000Z',
       stale: state.stale,
     },
-  };
+  });
 }
 
 const freshness = {
@@ -109,14 +120,16 @@ const freshness = {
       provide: HomeService,
       useValue: {
         getHome: () =>
-          Promise.resolve({
-            data: {
-              featured: [],
-              recentEpisodes: [],
-              recentAnime: [summary('a'), summary('b')],
-            },
-            meta: freshness,
-          }),
+          Promise.resolve(
+            partialIf(state.partial, {
+              data: {
+                featured: [],
+                recentEpisodes: [],
+                recentAnime: [summary('a'), summary('b')],
+              },
+              meta: freshness,
+            }),
+          ),
       },
     },
     {
@@ -133,24 +146,35 @@ const freshness = {
           return Promise.resolve(animeResponse());
         },
         getEpisodes: (_slug: string, page: number) =>
-          Promise.resolve({
-            data: [],
-            meta: {
-              page,
-              perPage: 50,
-              totalPages: 0,
-              totalRecords: 0,
-              firstNumber: null,
-              lastNumber: null,
-            },
-          }),
+          Promise.resolve(
+            partialIf(state.partial, {
+              data: [],
+              meta: {
+                page,
+                perPage: 50,
+                totalPages: 0,
+                totalRecords: 0,
+                firstNumber: null,
+                lastNumber: null,
+              },
+            }),
+          ),
       },
     },
     {
       provide: CatalogService,
       useValue: {
         getCatalog: () =>
-          Promise.resolve({ data: [summary('a')], meta: freshness }),
+          Promise.resolve({
+            data: [summary('a')],
+            meta: state.catalogPass
+              ? freshness
+              : {
+                  ...freshness,
+                  nextRefreshAt: freshness.fetchedAt,
+                  stale: true,
+                },
+          }),
         getSuggestions: () => Promise.resolve({ data: [summary('a')] }),
       },
     },
@@ -159,7 +183,9 @@ const freshness = {
       useValue: {
         getAnime: () =>
           Promise.resolve({
-            data: [{ slug: 'a', updatedAt: '2026-10-01T00:00:00.000Z' }],
+            data: state.stored
+              ? [{ slug: 'a', updatedAt: '2026-10-01T00:00:00.000Z' }]
+              : [],
           }),
       },
     },
@@ -170,7 +196,10 @@ const freshness = {
           Promise.resolve({
             data: {
               version: '0.7.1',
-              manifests: { win64: null, linuxX64: null },
+              manifests: {
+                win64: { url: 'u', sha256: 's', envelope: state.envelope },
+                linuxX64: null,
+              },
             },
           }),
       },
@@ -238,9 +267,7 @@ describe('public HTTP caching', () => {
   });
 
   afterEach(() => {
-    state.title = 'One Piece';
-    state.status = 'AIRING';
-    state.stale = false;
+    Object.assign(state, complete);
   });
 
   it('names only GET routes the API registers', () => {
@@ -341,6 +368,146 @@ describe('public HTTP caching', () => {
     expect(stale.headers['cache-control']).toBe(
       PUBLIC_CACHE_CONTROL.changingAnime,
     );
+  });
+
+  it.each([
+    ['/api/v1/home', { partial: true }],
+    ['/api/v1/anime/one-piece', { partial: true, status: 'FINISHED' }],
+    [
+      '/api/v1/anime/one-piece?incomingRelations=unreciprocated',
+      { partial: true, status: 'FINISHED' },
+    ],
+    ['/api/v1/anime/one-piece/episodes', { partial: true }],
+    ['/api/v1/catalog?page=1', { catalogPass: false }],
+    ['/api/v1/desktop/releases/latest', { envelope: null }],
+    ['/api/v1/sitemap/anime', { stored: false }],
+  ])(
+    'serves the partial answer of %s without letting anyone keep it',
+    async (url, partial) => {
+      const whole = await app.inject({ url });
+      Object.assign(state, partial);
+      const get = await app.inject({
+        url,
+        headers: { 'if-none-match': `*, ${String(whole.headers.etag)}` },
+      });
+      const head = await app.inject({ method: 'HEAD', url });
+
+      for (const response of [get, head]) {
+        expect(response.statusCode).toBe(200);
+        expect(response.headers['cache-control']).toBe(API_CACHE_CONTROL);
+        expect(response.headers.etag).toBeUndefined();
+        // Not kept, so it still tells its visitor what is left of the limit.
+        expect(response.headers['x-ratelimit-remaining']).toBeDefined();
+      }
+      expect(get.body).not.toContain('partial');
+      expect(Object.keys(get.json<object>())).toEqual(
+        Object.keys(whole.json<object>()),
+      );
+    },
+  );
+
+  it('keeps nothing of the visitor in the answers a shared cache may keep', async () => {
+    const visit = (
+      method: 'GET' | 'HEAD',
+      url: string,
+      visitor: string,
+      etag?: string,
+    ) =>
+      app.inject({
+        method,
+        url,
+        remoteAddress: visitor,
+        headers: {
+          origin: `https://${visitor}.example`,
+          'x-request-id': `request-of-${visitor.replaceAll('.', '-')}`,
+          ...(etag ? { 'if-none-match': etag } : {}),
+        },
+      });
+    for (const [url] of publicGets) {
+      const { etag } = (await visit('GET', url, '203.0.113.1')).headers;
+      // The second visitor has spent more of its quota than the first.
+      await visit('GET', url, '203.0.113.2');
+      await visit('GET', url, '203.0.113.2');
+      for (const [method, sent, status] of [
+        ['GET', undefined, 200],
+        ['HEAD', undefined, 200],
+        ['GET', String(etag), 304],
+      ] as const) {
+        const [one, two] = [
+          await visit(method, url, '203.0.113.1', sent),
+          await visit(method, url, '203.0.113.2', sent),
+        ].map(({ statusCode, headers }) => {
+          expect(statusCode, url).toBe(status);
+          return { ...headers, date: undefined };
+        });
+        expect(one, url).toEqual(two);
+        expect(
+          Object.keys(one).filter((name) => /ratelimit|request-id/.test(name)),
+        ).toEqual([]);
+      }
+    }
+  });
+
+  it('keeps the rate limit and request id headers on answers nobody else gets', async () => {
+    state.partial = true;
+    const home = await app.inject({
+      url: '/api/v1/home',
+      headers: { 'x-request-id': 'mine' },
+    });
+    expect(home.headers['x-request-id']).toBe('mine');
+
+    const devices = await app.inject({ url: '/api/v1/remote/devices' });
+    for (const response of [home, devices]) {
+      expect(response.headers['x-ratelimit-limit']).toBe('1000');
+      expect(response.headers['x-ratelimit-remaining']).toBeDefined();
+      expect(response.headers['x-ratelimit-reset']).toBeDefined();
+    }
+  });
+
+  it.each([
+    ['an unknown route', 'GET', '/api/v1/nothing-here', 404],
+    ['a method the route lacks', 'DELETE', '/api/v1/home', 404],
+    [
+      'an over-long slug',
+      'GET',
+      `/api/v1/anime/${'a'.repeat(MAX_ROUTE_PARAM_LENGTH + 1)}`,
+      414,
+    ],
+    ['a malformed URL', 'GET', '/api/v1/anime/%E0%A4%A', 400],
+    ['a rejected query', 'GET', '/api/v1/catalog?page=0', 400],
+    ['the contract', 'GET', '/openapi.json', 200],
+    ['the docs page', 'GET', '/docs', 200],
+    ['a static file of the docs', 'GET', '/docs/swagger-ui.css', 200],
+  ] as const)(
+    'answers %s with no-store',
+    async (_case, method, url, status) => {
+      const response = await app.inject({ method, url });
+
+      expect(response.statusCode).toBe(status);
+      expect(response.headers['cache-control']).toBe(API_CACHE_CONTROL);
+    },
+  );
+
+  it('answers a CORS preflight with no-store', async () => {
+    const response = await app.inject({
+      method: 'OPTIONS',
+      url: '/api/v1/home',
+      headers: {
+        origin: configuredOrigin,
+        'access-control-request-method': 'GET',
+      },
+    });
+
+    expect(response.statusCode).toBe(204);
+    expect(response.headers['cache-control']).toBe(API_CACHE_CONTROL);
+  });
+
+  it('answers no-store when a public answer fails to serialize', async () => {
+    state.title = 1n as unknown as string;
+    const response = await app.inject({ url: '/api/v1/anime/one-piece' });
+
+    expect(response.statusCode).toBe(500);
+    expect(response.headers['cache-control']).toBe(API_CACHE_CONTROL);
   });
 
   it('keeps no-store and no ETag on errors of public routes', async () => {
@@ -475,6 +642,18 @@ describe('health checks and the rate limit', () => {
       statuses.push(response.statusCode);
     }
     expect(statuses).toEqual([200, 200, 200, 200, 200, 429]);
+  });
+
+  it('answers the 429 of a public route with no-store and when to retry', async () => {
+    const visit = () =>
+      app.inject({ url: '/api/v1/home', remoteAddress: '203.0.113.10' });
+    for (let call = 0; call < 5; call += 1) await visit();
+    const limited = await visit();
+
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers['cache-control']).toBe(API_CACHE_CONTROL);
+    expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0);
+    expect(limited.headers['x-ratelimit-remaining']).toBe('0');
   });
 });
 

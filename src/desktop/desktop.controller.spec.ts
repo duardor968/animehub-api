@@ -12,8 +12,7 @@ import {
   it,
   vi,
 } from 'vitest';
-import { PUBLIC_CACHE_CONTROL } from '../common/http-cache';
-import { API_CACHE_CONTROL } from '../common/no-store.interceptor';
+import { API_CACHE_CONTROL, PUBLIC_CACHE_CONTROL } from '../common/http-cache';
 import { RETRY_AFTER_SECONDS } from '../common/problem-details.filter';
 import { configureApp } from '../configure-app';
 import { createFastifyAdapter } from '../fastify-adapter';

@@ -7,8 +7,9 @@ the `matches` operator is not available, so the expression only uses `in`,
 `eq` and `wildcard`).
 
 The origin decides everything else: which routes are public, for how long
-(`max-age`, `s-maxage`, `stale-while-revalidate`), and that errors, private
-routes and the live channel are `no-store`. The rule only makes the public GET
+(`max-age`, `s-maxage`, `stale-while-revalidate`), and that errors, incomplete
+answers (an anime or a home still missing data), private routes and the live
+channel are `no-store`. The rule only makes the public GET
 routes eligible and tells Cloudflare to respect the origin, so a path that
 matches by mistake still answers `no-store` and is never kept.
 
@@ -79,8 +80,10 @@ ruleset (add it to the existing rules; a `PUT` replaces them all):
 
 Public GET answers carry `Access-Control-Allow-Origin: *` and no
 `Vary: Origin`, so one cached copy serves every site. They carry
-`Vary: Accept-Encoding`, which Cloudflare handles itself. Private routes keep
-the configured origins with `Vary: Origin` and `no-store`.
+`Vary: Accept-Encoding`, which Cloudflare handles itself. Nor do they carry
+anything of the visitor who asked: `X-RateLimit-*` and `X-Request-Id` are only
+sent with `no-store` answers. Private routes keep the configured origins with
+`Vary: Origin` and `no-store`.
 
 ## Check after applying
 

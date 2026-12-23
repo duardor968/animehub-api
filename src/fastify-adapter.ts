@@ -1,5 +1,11 @@
 import { FastifyAdapter } from '@nestjs/platform-fastify';
-import { LogController } from 'fastify';
+import {
+  LogController,
+  type FastifyError,
+  type FastifyReply,
+  type FastifyRequest,
+} from 'fastify';
+import { API_CACHE_CONTROL } from './common/http-cache';
 
 // Source slugs are full romanized titles and can exceed Fastify's 100-character
 // default. Keep a finite bound, shared by runtime, OpenAPI generation and tests.
@@ -48,7 +54,17 @@ export function isLivenessCheck(request: {
 }
 
 export function createFastifyAdapter(logging = false): FastifyAdapter {
-  return new FastifyAdapter({
+  const adapter = new FastifyAdapter({
+    // The router rejects a malformed URL (400) or an over-long parameter (414)
+    // before any hook. Replaces Nest's default, which only adds the headers of
+    // app.useSecurityHeaders(), not used here.
+    frameworkErrors: (
+      error: FastifyError,
+      _request: FastifyRequest,
+      reply: FastifyReply,
+    ) => {
+      reply.header('Cache-Control', API_CACHE_CONTROL).send(error);
+    },
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH },
     logController: new LogController({
@@ -71,4 +87,11 @@ export function createFastifyAdapter(logging = false): FastifyAdapter {
         }
       : false,
   });
+  // The first hook of every request, before CORS, the rate limit and the
+  // not-found handler can answer: no-store unless a public policy replaces it.
+  adapter.setOnRequestHook((_request, reply: FastifyReply, done) => {
+    reply.header('Cache-Control', API_CACHE_CONTROL);
+    done();
+  });
+  return adapter;
 }
