@@ -8,3 +8,4 @@ allowBuilds:
 overrides:
   effect: 3.22.6
   cross-spawn: 7.1.2
+  mysql2: 3.27.0
