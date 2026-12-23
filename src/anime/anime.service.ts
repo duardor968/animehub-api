@@ -122,7 +122,8 @@ export class AnimeService implements OnModuleDestroy {
    * open holds the moment back. It is read before the changes, in its own
    * statement: a transaction that ends in between is then in the answer, and
    * one that starts in between stamps later. PostgreSQL shows this role its
-   * own transactions, and every writer connects with it.
+   * own transactions, and every writer connects with it; one made by hand with
+   * another role is not waited for.
    */
   private async settledMoment() {
     const [row] = await this.prisma.$queryRaw<

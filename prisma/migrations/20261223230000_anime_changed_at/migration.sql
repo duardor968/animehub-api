@@ -25,6 +25,10 @@
 --   ./node_modules/.bin/prisma migrate resolve --rolled-back 20261223230000_anime_changed_at
 -- and deploy again.
 --
+-- After restoring a dump, "changedAt" goes back with the data and no client
+-- would hear of it:
+--   UPDATE "Anime" SET "changedAt" = now() AT TIME ZONE 'UTC';
+--
 -- The previous API version works with it applied. Down (revert by hand):
 --   DROP FUNCTION "anime_stamp_change", "anime_of_rows_changed",
 --     "anime_of_episodes_changed", "anime_of_relations_changed",
@@ -139,8 +143,8 @@ BEGIN
     REFERENCING OLD TABLE AS changed
     FOR EACH STATEMENT EXECUTE FUNCTION "anime_of_relations_changed"();
 
-  -- The position orders the list of the anime the relation starts from; the
-  -- one it points to shows no order.
+  -- The position orders the list of the anime the relation starts from, so
+  -- only that one changes; the one it points to carries it too, unused.
   CREATE FUNCTION "anime_of_relations_updated"() RETURNS trigger
   LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
   BEGIN
