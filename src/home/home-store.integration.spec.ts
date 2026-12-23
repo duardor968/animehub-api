@@ -306,13 +306,20 @@ describe.skipIf(!testUrl)(
         await connection.query(
           `LOCK TABLE "${schema}"."Snapshot" IN ACCESS EXCLUSIVE MODE`,
         );
+        // By this spec's schema: others run on the same server meanwhile.
+        const reads = async () =>
+          (
+            await admin.query<{ query: string }>(
+              "SELECT query FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%' || $1 || '%' AND pid <> pg_backend_pid()",
+              [`"${schema}"."Snapshot"`],
+            )
+          ).rows;
         const start = performance.now();
-        await expect(first.read()).rejects.toThrow();
+        const refused = expect(first.read()).rejects.toThrow();
+        await vi.waitFor(async () => expect(await reads()).toHaveLength(1));
+        await refused;
         expect(performance.now() - start).toBeLessThan(2_500);
-        const active = await admin.query(
-          "SELECT query FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%Snapshot%' AND pid <> pg_backend_pid()",
-        );
-        expect(active.rows).toEqual([]);
+        expect(await reads()).toEqual([]);
       } finally {
         await connection.query('ROLLBACK');
         connection.release();
