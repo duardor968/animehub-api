@@ -176,7 +176,6 @@ describe.skipIf(!testUrl)(
       const config = new ConfigService({ DATABASE_URL: url.toString() });
       prisma = new PrismaService(config);
       catalog = new CatalogService(
-        config,
         prisma,
         new ProjectionService(prisma),
         {} as AnimeAv1Service,
@@ -327,6 +326,15 @@ describe.skipIf(!testUrl)(
       ],
       [['accion', 'comedia', 'drama'], ['11']],
       [['accion', 'unknown'], []],
+      // An internal caller may repeat a slug: it counts once.
+      [
+        ['accion', 'accion'],
+        ['11', '10', '9'],
+      ],
+      [
+        ['comedia', 'accion', 'comedia'],
+        ['11', '9'],
+      ],
     ])('keeps the anime having every genre in %o', async (genre, expected) => {
       expect(await ids({ genre })).toEqual(expected);
     });

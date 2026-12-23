@@ -37,10 +37,9 @@ export function catalogListing(schema: Prisma.Sql, query: CatalogQueryDto) {
     conditions.push(
       Prisma.sql`a."categoryId" IN (SELECT c."id" FROM ${table('Category')} c WHERE c."slug" IN (${Prisma.join(categories)}))`,
     );
-  // Several genres: the anime that have all of them (the slugs are unique,
-  // see CatalogQueryDto). One pass over those genres' rows, not one
-  // subquery per anime.
-  const genres = query.genre ?? [];
+  // Several genres: the anime that have all of them. One pass over those
+  // genres' rows, not one subquery per anime; the count needs each slug once.
+  const genres = [...new Set(query.genre ?? [])];
   if (genres.length > 0)
     conditions.push(
       Prisma.sql`a."id" IN (SELECT ag."animeId" FROM ${table('AnimeGenre')} ag JOIN ${table('Genre')} g ON g."id" = ag."genreId" WHERE g."slug" IN (${Prisma.join(genres)}) GROUP BY ag."animeId" HAVING count(*) = ${genres.length})`,
