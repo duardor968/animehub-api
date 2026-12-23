@@ -23,6 +23,7 @@ import {
 
 export const DEFAULT_DESKTOP_GITHUB_REPO = 'duardor968/animehub-desktop';
 export const GITHUB_FETCH_TIMEOUT_MS = 15_000;
+export const DESKTOP_RELEASE_CACHE_TTL_MS = 5 * 60_000;
 const GITHUB_USER_AGENT = 'animehub-api';
 const MAX_CHECKSUMS_BYTES = 256 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -226,20 +227,40 @@ export class DesktopService {
     string,
     Promise<DesktopReleaseResponseDto>
   >();
+  private readonly releaseCache = new Map<
+    string,
+    { dto: DesktopReleaseDto; cachedAt: number }
+  >();
+  private readonly githubReleaseEtags = new Map<string, string>();
 
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
   ) {}
 
+  clearCache(channel?: string) {
+    if (channel) {
+      this.releaseCache.delete(channel);
+      return;
+    }
+    this.releaseCache.clear();
+  }
+
   async getLatest(
     channel: string = 'stable',
   ): Promise<DesktopReleaseResponseDto> {
+    const cached = this.releaseCache.get(channel);
+    if (cached && Date.now() - cached.cachedAt < DESKTOP_RELEASE_CACHE_TTL_MS) {
+      return { data: cached.dto };
+    }
+
     const existing = await this.prisma.desktopRelease.findUnique({
       where: { channel },
     });
     if (existing) {
-      return { data: this.toDto(existing) };
+      const dto = this.toDto(existing);
+      this.releaseCache.set(channel, { dto, cachedAt: Date.now() });
+      return { data: dto };
     }
 
     if (channel === 'stable') {
@@ -312,11 +333,35 @@ export class DesktopService {
       .get<string>('DESKTOP_MIRROR_BASE_URL')
       ?.trim();
 
-    const release = await this.fetchLatestGithubRelease(
+    const existing = await this.prisma.desktopRelease.findUnique({
+      where: { channel },
+    });
+    const etagKey = `${channel}:${repo}`;
+    const cachedEtag = existing
+      ? this.githubReleaseEtags.get(etagKey)
+      : undefined;
+
+    const fetched = await this.fetchLatestGithubRelease(
       repo,
       githubToken,
+      cachedEtag,
       signal,
     );
+    if (fetched.notModified) {
+      if (!existing) {
+        throw new ServiceUnavailableException(
+          'GitHub releases API returned 304 without a stored release.',
+        );
+      }
+      if (fetched.etag) {
+        this.githubReleaseEtags.set(etagKey, fetched.etag);
+      }
+      const dto = this.toDto(existing);
+      this.releaseCache.set(channel, { dto, cachedAt: Date.now() });
+      return { data: dto };
+    }
+
+    const { release, etag } = fetched;
     const publishedAt = new Date(release.published_at);
     if (Number.isNaN(publishedAt.getTime())) {
       throw new ServiceUnavailableException(
@@ -347,9 +392,6 @@ export class DesktopService {
       signal,
     );
 
-    const existing = await this.prisma.desktopRelease.findUnique({
-      where: { channel },
-    });
     const isNewer =
       existing !== null &&
       isStrictlyNewerRelease(
@@ -389,14 +431,29 @@ export class DesktopService {
       },
     });
 
-    return { data: this.toDto(saved) };
+    if (etag) {
+      this.githubReleaseEtags.set(etagKey, etag);
+    } else {
+      this.githubReleaseEtags.delete(etagKey);
+    }
+    const dto = this.toDto(saved);
+    this.releaseCache.set(channel, { dto, cachedAt: Date.now() });
+    return { data: dto };
   }
 
   private async fetchLatestGithubRelease(
     repo: string,
     token: string | undefined,
+    etag: string | undefined,
     signal?: AbortSignal,
-  ) {
+  ): Promise<
+    | { notModified: true; etag?: string }
+    | {
+        notModified: false;
+        release: z.infer<typeof githubReleaseSchema>;
+        etag?: string;
+      }
+  > {
     const url = `https://api.github.com/repos/${repo}/releases/latest`;
     const headers: Record<string, string> = {
       Accept: 'application/vnd.github+json',
@@ -405,6 +462,9 @@ export class DesktopService {
     };
     if (token) {
       headers.Authorization = `Bearer ${token}`;
+    }
+    if (etag) {
+      headers['If-None-Match'] = etag;
     }
 
     let response: Response;
@@ -420,6 +480,11 @@ export class DesktopService {
       );
     }
 
+    const responseEtag = response.headers.get('etag')?.trim() || undefined;
+    if (response.status === 304) {
+      await response.body?.cancel();
+      return { notModified: true, etag: responseEtag ?? etag };
+    }
     if (response.status === 404) {
       throw new NotFoundException(
         'No published desktop release was found on GitHub.',
@@ -451,7 +516,7 @@ export class DesktopService {
         'Latest GitHub release is not a published stable release.',
       );
     }
-    return parsed.data;
+    return { notModified: false, release: parsed.data, etag: responseEtag };
   }
 
   private async fetchChecksums(

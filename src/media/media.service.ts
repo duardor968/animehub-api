@@ -29,8 +29,14 @@ const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_PIXELS = 4096 * 4096;
 const FETCH_TIMEOUT_MS = 15_000;
 const RETRY_FAILED_AFTER_MS = 24 * 60 * 60_000;
+// Source 403/404/410 assets (e.g. missing backdrops) rarely appear later; retry
+// every 60 days instead of daily to stop churning thousands of missing rows.
+export const RETRY_MISSING_AFTER_MS = 60 * 24 * 60 * 60_000;
 // As long as the source itself lets its images be cached.
 const REVALIDATE_AFTER_MS = 365 * 24 * 60 * 60_000;
+// Sized above the ~70k READY MediaAsset rows in production (~12-15 MB RAM).
+export const READY_CACHE_MAX_ENTRIES = 80_000;
+export const MEDIA_POLLING_INTERVAL_SECONDS = 10;
 export const MEDIA_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 
 const SETTINGS = [
@@ -86,12 +92,53 @@ function* imageOwners(value: unknown): Generator<Record<string, unknown>> {
   }
 }
 
-function isDue(asset: MediaAsset | undefined, now: number) {
+type MediaAssetLookup = Pick<
+  MediaAsset,
+  'sourceUrl' | 'status' | 'version' | 'widths' | 'checkedAt'
+>;
+
+export class ReadyMediaCache {
+  private readonly entries = new Map<string, MediaAssetLookup>();
+
+  constructor(private readonly maxEntries: number = READY_CACHE_MAX_ENTRIES) {}
+
+  get size() {
+    return this.entries.size;
+  }
+
+  get(sourceUrl: string): MediaAssetLookup | undefined {
+    const entry = this.entries.get(sourceUrl);
+    if (!entry) return undefined;
+    this.entries.delete(sourceUrl);
+    this.entries.set(sourceUrl, entry);
+    return entry;
+  }
+
+  set(sourceUrl: string, entry: MediaAssetLookup) {
+    if (this.entries.has(sourceUrl)) {
+      this.entries.delete(sourceUrl);
+    }
+    this.entries.set(sourceUrl, entry);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  delete(sourceUrl: string) {
+    this.entries.delete(sourceUrl);
+  }
+}
+
+function isDue(asset: MediaAssetLookup | undefined, now: number) {
   if (!asset) return true;
   const age = now - asset.checkedAt.getTime();
-  return asset.status === MediaAssetStatus.READY
-    ? age > REVALIDATE_AFTER_MS
-    : age > RETRY_FAILED_AFTER_MS;
+  if (asset.status === MediaAssetStatus.READY) return age > REVALIDATE_AFTER_MS;
+  if (asset.status === MediaAssetStatus.MISSING) {
+    return age > RETRY_MISSING_AFTER_MS;
+  }
+  return age > RETRY_FAILED_AFTER_MS;
 }
 
 /**
@@ -107,6 +154,7 @@ export class MediaService implements OnModuleInit {
     publicUrl: string;
   } | null = null;
   private readonly userAgent: string;
+  private readonly readyCache = new ReadyMediaCache(READY_CACHE_MAX_ENTRIES);
   private boss: PgBoss | null = null;
 
   constructor(
@@ -153,7 +201,10 @@ export class MediaService implements OnModuleInit {
     // Two downloads at a time per instance, to spare the source CDN.
     await this.boss?.work<{ url: string }>(
       QUEUE_NAME,
-      { localConcurrency: 2, pollingIntervalSeconds: 2 },
+      {
+        localConcurrency: 2,
+        pollingIntervalSeconds: MEDIA_POLLING_INTERVAL_SECONDS,
+      },
       async (jobs) => {
         for (const job of jobs) await this.convert(job.data.url);
       },
@@ -177,15 +228,38 @@ export class MediaService implements OnModuleInit {
       ),
     ];
     if (!urls.length) return body;
-    let assets: Map<string, MediaAsset>;
-    try {
-      const rows = await this.prisma.mediaAsset.findMany({
-        where: { sourceUrl: { in: urls } },
-      });
-      assets = new Map(rows.map((row) => [row.sourceUrl, row]));
-    } catch (error) {
-      this.logger.warn(`Image lookup failed: ${String(error)}`);
-      return body;
+    const assets = new Map<string, MediaAssetLookup>();
+    const missingUrls: string[] = [];
+    for (const url of urls) {
+      const cached = this.readyCache.get(url);
+      if (cached) assets.set(url, cached);
+      else missingUrls.push(url);
+    }
+    if (missingUrls.length > 0) {
+      try {
+        const rows = await this.prisma.mediaAsset.findMany({
+          where: { sourceUrl: { in: missingUrls } },
+        });
+        for (const row of rows) {
+          assets.set(row.sourceUrl, row);
+          if (
+            row.status === MediaAssetStatus.READY &&
+            row.version &&
+            row.widths.length > 0
+          ) {
+            this.readyCache.set(row.sourceUrl, {
+              sourceUrl: row.sourceUrl,
+              status: MediaAssetStatus.READY,
+              version: row.version,
+              widths: row.widths,
+              checkedAt: row.checkedAt,
+            });
+          }
+        }
+      } catch (error) {
+        this.logger.warn(`Image lookup failed: ${String(error)}`);
+        return body;
+      }
     }
     for (const owner of owners) {
       for (const field of IMAGE_FIELDS) {
@@ -230,6 +304,7 @@ export class MediaService implements OnModuleInit {
           where: { sourceUrl },
           data: { checkedAt },
         });
+        this.syncReadyCache(sourceUrl, asset, checkedAt);
         return;
       }
       if (!response.ok) {
@@ -250,6 +325,7 @@ export class MediaService implements OnModuleInit {
           where: { sourceUrl },
           data: { etag, checkedAt },
         });
+        this.syncReadyCache(sourceUrl, asset, checkedAt);
         return;
       }
       const variants = await toWebp(input, WIDTHS[kind]).catch(
@@ -283,6 +359,13 @@ export class MediaService implements OnModuleInit {
         create: { sourceUrl, ...data },
         update: data,
       });
+      this.readyCache.set(sourceUrl, {
+        sourceUrl,
+        status: MediaAssetStatus.READY,
+        version,
+        widths: data.widths,
+        checkedAt,
+      });
     } catch (error) {
       const status =
         error instanceof MissingSourceError
@@ -297,13 +380,36 @@ export class MediaService implements OnModuleInit {
           ...(asset?.status === MediaAssetStatus.READY ? {} : { status }),
         },
       });
+      this.syncReadyCache(sourceUrl, asset, checkedAt);
       this.logger.warn(`Image ${sourceUrl} not converted: ${String(error)}`);
       // Anything else is transient: pg-boss retries it with backoff.
       if (!(error instanceof UnusableSourceError)) throw error;
     }
   }
 
-  private url(asset: MediaAsset, width: number) {
+  private syncReadyCache(
+    sourceUrl: string,
+    asset: MediaAsset | null,
+    checkedAt: Date,
+  ) {
+    if (
+      asset?.status === MediaAssetStatus.READY &&
+      asset.version &&
+      asset.widths.length > 0
+    ) {
+      this.readyCache.set(sourceUrl, {
+        sourceUrl,
+        status: MediaAssetStatus.READY,
+        version: asset.version,
+        widths: asset.widths,
+        checkedAt,
+      });
+    } else {
+      this.readyCache.delete(sourceUrl);
+    }
+  }
+
+  private url(asset: MediaAssetLookup, width: number) {
     return `${this.storage!.publicUrl}/${objectKey(asset.sourceUrl, asset.version!, width)}`;
   }
 

@@ -12,6 +12,7 @@ import { Prisma, type DesktopRelease } from '../generated/prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   buildAssetUrls,
+  DESKTOP_RELEASE_CACHE_TTL_MS,
   DesktopService,
   isStrictlyNewerRelease,
   normalizeVersionFromTag,
@@ -715,5 +716,81 @@ describe('DesktopService sync & cache behavior', () => {
       sha256: '',
       envelope: null,
     });
+  });
+
+  it('caches latest DesktopRelease in memory so a second getLatest does not hit the DB', async () => {
+    vi.useFakeTimers();
+    try {
+      const cached: DesktopRelease = {
+        channel: 'stable',
+        version: '0.5.0',
+        tag: 'v0.5.0',
+        publishedAt: new Date('2026-11-27T18:00:00Z'),
+        notes: 'Cached notes',
+        releaseUrl:
+          'https://github.com/duardor968/animehub-desktop/releases/tag/v0.5.0',
+        paused: false,
+        minSupportedVersion: null,
+        assets: {
+          windowsInstaller: null,
+          windowsPortable: null,
+          linuxAppImage: null,
+          linuxDeb: null,
+        },
+        manifests: { win64: null, linuxX64: null },
+        syncedAt: new Date('2026-11-27T18:01:00Z'),
+        updatedAt: new Date('2026-11-27T18:01:00Z'),
+      };
+      const h = createHarness({}, cached);
+
+      const first = await h.service.getLatest('stable');
+      const second = await h.service.getLatest('stable');
+
+      expect(first).toEqual(second);
+      expect(h.prisma.desktopRelease.findUnique).toHaveBeenCalledTimes(1);
+
+      // Once the cache TTL expires, the next read refreshes from DB.
+      await vi.advanceTimersByTimeAsync(DESKTOP_RELEASE_CACHE_TTL_MS + 1);
+      await h.service.getLatest('stable');
+      expect(h.prisma.desktopRelease.findUnique).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('polls GitHub with If-None-Match ETag and skips asset downloads and DB writes on 304', async () => {
+    const fetchMock = vi
+      .fn<(input: string | URL, init?: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify(makeReleasePayload({ assets: [] })), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            etag: 'W/"release-v0.5.0"',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 304,
+          headers: { etag: 'W/"release-v0.5.0"' },
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const h = createHarness();
+    const first = await h.service.syncLatestRelease('stable');
+    const second = await h.service.syncLatestRelease('stable');
+
+    expect(first.data.version).toBe('0.5.0');
+    expect(second.data.version).toBe('0.5.0');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[1]?.headers).not.toHaveProperty(
+      'If-None-Match',
+    );
+    expect(fetchMock.mock.calls[1]?.[1]?.headers).toMatchObject({
+      'If-None-Match': 'W/"release-v0.5.0"',
+    });
+    expect(h.prisma.desktopRelease.upsert).toHaveBeenCalledTimes(1);
   });
 });

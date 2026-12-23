@@ -124,6 +124,7 @@ describe('DesktopController HTTP boundary', () => {
 
   afterEach(() => {
     currentRow = releaseRow;
+    app.get(DesktopService).clearCache();
     vi.unstubAllGlobals();
   });
 
