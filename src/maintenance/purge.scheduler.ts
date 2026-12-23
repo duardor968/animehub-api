@@ -6,6 +6,8 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CATALOG_PASS_KEY } from '../catalog/catalog.service';
+import { Prisma } from '../generated/prisma/client';
+import { RemoteRequestStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 
 const INTERVAL_MS = 6 * 60 * 60_000;
@@ -27,6 +29,30 @@ export const DOWNLOAD_JOB_RETENTION_MS = 6 * HOUR_MS;
  * in the browser's history for this long; pending ones wait for the PC.
  */
 export const REMOTE_REQUEST_RETENTION_MS = 30 * 24 * HOUR_MS;
+/**
+ * Rows per DELETE, cascades included: each statement stays far below the
+ * 10 s statement_timeout however large the backlog.
+ */
+export const PURGE_BATCH = 500;
+/**
+ * Batches per table and run; a larger backlog goes on in the next run, so
+ * one run never holds a connection for long.
+ */
+export const PURGE_MAX_BATCHES = 20;
+/** Answered requests, listed so the purge reads the (status, createdAt) index. */
+const ANSWERED_REQUESTS = Object.values(RemoteRequestStatus).filter(
+  (status) => status !== RemoteRequestStatus.pending,
+);
+
+/** A model whose expired rows are deleted by id, a batch at a time. */
+interface Purgeable<Where> {
+  findMany(args: {
+    where: Where;
+    select: { id: true };
+    take: number;
+  }): Promise<{ id: string }[]>;
+  deleteMany(args: { where: Where }): Promise<{ count: number }>;
+}
 
 /**
  * Deletes, every 6 hours, the rows nothing reads any more: stored search
@@ -59,29 +85,59 @@ export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {
 
   async purge(now = new Date()) {
     const before = (ms: number) => new Date(now.getTime() - ms);
-    const snapshots = await this.prisma.snapshot.deleteMany({
-      where: {
+    const snapshots = await this.deleteInBatches<Prisma.SnapshotWhereInput>(
+      this.prisma.snapshot,
+      {
         kind: 'CATALOG',
         key: { not: CATALOG_PASS_KEY },
         nextRefreshAt: { lt: before(SEARCH_RETENTION_MS) },
       },
-    });
-    const downloadJobs = await this.prisma.downloadJob.deleteMany({
-      where: { expiresAt: { lt: before(DOWNLOAD_JOB_RETENTION_MS) } },
-    });
-    const remoteRequests = await this.prisma.remoteRequest.deleteMany({
-      where: {
-        status: { not: 'pending' },
-        createdAt: { lt: before(REMOTE_REQUEST_RETENTION_MS) },
-      },
-    });
+    );
+    const downloadJobs =
+      await this.deleteInBatches<Prisma.DownloadJobWhereInput>(
+        this.prisma.downloadJob,
+        { expiresAt: { lt: before(DOWNLOAD_JOB_RETENTION_MS) } },
+      );
+    const remoteRequests =
+      await this.deleteInBatches<Prisma.RemoteRequestWhereInput>(
+        this.prisma.remoteRequest,
+        {
+          status: { in: ANSWERED_REQUESTS },
+          createdAt: { lt: before(REMOTE_REQUEST_RETENTION_MS) },
+        },
+      );
     const deleted = {
-      snapshots: snapshots.count,
-      downloadJobs: downloadJobs.count,
-      remoteRequests: remoteRequests.count,
+      snapshots,
+      downloadJobs,
+      remoteRequests,
     };
     if (Object.values(deleted).some(Boolean))
       this.logger.log({ event: 'purge', ...deleted });
+    return deleted;
+  }
+
+  /**
+   * Deletes the rows matching `where`, up to PURGE_BATCH per statement and
+   * PURGE_MAX_BATCHES statements. The delete repeats `where` so a row renewed
+   * after it was listed stays.
+   */
+  private async deleteInBatches<Where>(
+    model: Purgeable<Where>,
+    where: Where,
+  ): Promise<number> {
+    let deleted = 0;
+    for (let batch = 0; batch < PURGE_MAX_BATCHES && !this.stopped; batch++) {
+      const ids = (
+        await model.findMany({ where, select: { id: true }, take: PURGE_BATCH })
+      ).map(({ id }) => id);
+      if (ids.length === 0) break;
+      deleted += (
+        await model.deleteMany({
+          where: { AND: [where, { id: { in: ids } }] } as Where,
+        })
+      ).count;
+      if (ids.length < PURGE_BATCH) break;
+    }
     return deleted;
   }
 

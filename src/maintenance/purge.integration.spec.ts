@@ -4,7 +4,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Pool } from 'pg';
 import { PrismaService } from '../prisma/prisma.service';
-import { PurgeScheduler } from './purge.scheduler';
+import { PURGE_BATCH, PurgeScheduler } from './purge.scheduler';
 
 const testUrl = process.env.TEST_DATABASE_URL;
 const schema = `purge_test_${randomUUID().replaceAll('-', '')}`;
@@ -176,6 +176,53 @@ describe.skipIf(!testUrl)(
         downloadJobs: 0,
         remoteRequests: 0,
       });
+    });
+
+    it('deletes a backlog larger than one batch, cascades included', async () => {
+      const now = new Date();
+      const old = new Date(now.getTime() - 25 * HOUR);
+      const anime = await prisma.anime.create({
+        data: {
+          sourceId: 'backlog',
+          slug: 'anime-backlog',
+          title: 'Backlog',
+          sourceUrl: 'https://animeav1.com/media/anime-backlog',
+          lastSeenAt: now,
+          lastFetchedAt: now,
+          nextRefreshAt: now,
+        },
+      });
+      const backlog = 2 * PURGE_BATCH + 1;
+      const keys = Array.from(
+        { length: backlog },
+        (_, index) => `catalog:backlog-${index}`,
+      );
+      await prisma.snapshot.createMany({
+        data: keys.map((key) => ({
+          key,
+          kind: 'CATALOG' as const,
+          fetchedAt: old,
+          nextRefreshAt: old,
+        })),
+      });
+      const snapshots = await prisma.snapshot.findMany({
+        where: { key: { in: keys } },
+        select: { id: true },
+      });
+      await prisma.snapshotItem.createMany({
+        data: snapshots.map(({ id }) => ({
+          snapshotId: id,
+          animeId: anime.id,
+          position: 0,
+        })),
+      });
+      const items = await prisma.snapshotItem.count();
+
+      expect((await purge.purge(now)).snapshots).toBe(backlog);
+      expect(
+        await prisma.snapshot.count({ where: { key: { in: keys } } }),
+      ).toBe(0);
+      expect(await prisma.snapshotItem.count()).toBe(items - backlog);
     });
   },
 );
