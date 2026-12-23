@@ -5,6 +5,7 @@ import type {
   FastifyRequest,
   RouteOptions,
 } from 'fastify';
+import type { AnimeResponseDto } from './contracts';
 import type { DesktopReleaseResponseDto } from '../desktop/desktop.dto';
 
 /**
@@ -62,7 +63,7 @@ function isPartial(body: unknown): boolean {
 export const PUBLIC_CACHE_CONTROL = {
   home: 'public, max-age=30, s-maxage=60, stale-while-revalidate=120',
   schedule: 'public, max-age=60, s-maxage=180, stale-while-revalidate=300',
-  /** A finished anime whose detail is fresh: it rarely changes. */
+  /** A finished anime, fresh and with its related titles whole: it rarely changes. */
   finishedAnime:
     'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400',
   /** Airing, upcoming or stale details, and every episode page. */
@@ -80,11 +81,14 @@ const fixed =
     value;
 
 function animePolicy(body: unknown): string {
-  const response = body as {
-    data?: { status?: unknown };
-    meta?: { stale?: unknown };
-  } | null;
-  return response?.data?.status === 'FINISHED' && response.meta?.stale === false
+  const { data, meta } = body as AnimeResponseDto;
+  // A related title gets its synopsis when it is detailed on its own, which
+  // this very visit may have started: the page is not settled until then.
+  const settled =
+    data.status === 'FINISHED' &&
+    !meta.stale &&
+    data.relations.every(({ anime }) => anime.synopsis !== null);
+  return settled
     ? PUBLIC_CACHE_CONTROL.finishedAnime
     : PUBLIC_CACHE_CONTROL.changingAnime;
 }

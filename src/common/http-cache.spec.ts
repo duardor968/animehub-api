@@ -64,6 +64,7 @@ const state = {
   status: 'AIRING',
   stale: false,
   partial: false,
+  relatedSynopsis: 'Whole' as string | null,
   // Whether the catalog pass ran, a manifest was embedded and an anime stored.
   catalogPass: true,
   envelope: {} as object | null,
@@ -79,7 +80,11 @@ function animeResponse() {
       genres: [],
       relations: [
         { kind: 'SIDE_STORY', position: 0, anime: summary('one-piece-film') },
-        { kind: 'SEQUEL', position: 1, anime: summary('one-piece-2') },
+        {
+          kind: 'SEQUEL',
+          position: 1,
+          anime: { ...summary('one-piece-2'), synopsis: state.relatedSynopsis },
+        },
       ],
       incomingRelations: [
         { kind: 'MAIN_STORY', position: 0, anime: summary('one-piece-film') },
@@ -356,18 +361,21 @@ describe('public HTTP caching', () => {
     });
   });
 
-  it('caches a finished anime longer, unless its detail is stale', async () => {
+  it('caches a finished anime longer, unless its detail is stale or a related title lacks its synopsis', async () => {
     state.status = 'FINISHED';
     const fresh = await app.inject({ url: '/api/v1/anime/one-piece' });
+    state.relatedSynopsis = null;
+    const unsettled = await app.inject({ url: '/api/v1/anime/one-piece' });
+    state.relatedSynopsis = 'Whole';
     state.stale = true;
     const stale = await app.inject({ url: '/api/v1/anime/one-piece' });
 
     expect(fresh.headers['cache-control']).toBe(
       PUBLIC_CACHE_CONTROL.finishedAnime,
     );
-    expect(stale.headers['cache-control']).toBe(
-      PUBLIC_CACHE_CONTROL.changingAnime,
-    );
+    for (const { headers } of [unsettled, stale]) {
+      expect(headers['cache-control']).toBe(PUBLIC_CACHE_CONTROL.changingAnime);
+    }
   });
 
   it.each([
