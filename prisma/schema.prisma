@@ -402,6 +402,8 @@ model RemoteRequest {
   @@unique([sessionId, idempotencyKey])
   @@index([deviceId, status, createdAt])
   @@index([sessionId, createdAt])
+  // The purge reads answered requests by age.
+  @@index([status, createdAt])
 }
 
 model DesktopRelease {
