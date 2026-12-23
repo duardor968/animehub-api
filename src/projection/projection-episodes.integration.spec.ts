@@ -181,5 +181,52 @@ describe.skipIf(!testUrl)(
       const clash = [episode(1), { ...episode(2), id: 'other-1', number: 1 }];
       await expect(projection.upsertDetail(detail(clash))).rejects.toThrow();
     });
+
+    it('retries the episode write that PostgreSQL picks to end a deadlock', async () => {
+      const other = (number: number) => ({
+        ...episode(number),
+        id: `deadlock-${number}`,
+      });
+      const anime = (titles: string[]) => ({
+        ...detail(titles.map((title, index) => ({ ...other(index), title }))),
+        id: 'deadlock',
+        slug: 'deadlock',
+      });
+      await projection.upsertDetail(anime(['First', 'Second']));
+      // Another writer holds the second episode, the batch locks the first
+      // and waits; then the other writer wants the first one.
+      const writer = await admin.connect();
+      try {
+        await writer.query(`SET search_path TO "${schema}"`);
+        await writer.query('BEGIN');
+        await writer.query(
+          `UPDATE "Episode" SET "title" = 'Writer' WHERE "sourceId" = 'deadlock-1'`,
+        );
+        const batch = projection
+          .upsertDetail(anime(['Source 0', 'Source 1']))
+          .then(
+            () => null,
+            (error: unknown) => error,
+          );
+        await new Promise((done) => setTimeout(done, 300));
+        // PostgreSQL ends the deadlock by failing the batch, which waited
+        // first; the writer goes on.
+        await writer.query(
+          `UPDATE "Episode" SET "title" = 'Writer' WHERE "sourceId" = 'deadlock-0'`,
+        );
+        await writer.query('COMMIT');
+        const failure = await batch;
+        expect(failure).toBeNull();
+      } finally {
+        writer.release();
+      }
+      const titles = (
+        await prisma.episode.findMany({
+          where: { anime: { slug: 'deadlock' } },
+          orderBy: { number: 'asc' },
+        })
+      ).map((row) => row.title);
+      expect(titles).toEqual(['Source 0', 'Source 1']);
+    }, 15_000);
   },
 );

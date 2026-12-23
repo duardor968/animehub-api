@@ -262,9 +262,26 @@ export class ProjectionService {
       ...new Map(source.map((episode) => [episode.id, episode])).values(),
     ];
     if (episodes.length === 0) return;
+    // The statement locks every episode it writes. A writer holding some of
+    // them in a transaction (home refresh) can deadlock with it; PostgreSQL
+    // then fails one side. Retry it: the statement is idempotent.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.writeEpisodes(animeId, episodes);
+      } catch (error) {
+        const conflict =
+          error instanceof Prisma.PrismaClientKnownRequestError &&
+          (error.meta?.driverAdapterError as { cause?: { kind?: string } })
+            ?.cause?.kind === 'TransactionWriteConflict';
+        if (!conflict || attempt === 3) throw error;
+      }
+    }
+  }
+
+  private writeEpisodes(animeId: string, episodes: SourceEpisode[]) {
     const column = <T>(pick: (episode: SourceEpisode) => T) =>
       episodes.map(pick);
-    await this.prisma.$executeRaw`
+    return this.prisma.$executeRaw`
       INSERT INTO ${this.prisma.schema}."Episode" AS e ("id", "sourceId", "animeId", "number", "title", "imageUrl", "sourcePath", "publishedAt", "lastSeenAt", "updatedAt")
       SELECT gen_random_uuid()::text, v."sourceId", ${animeId}, v."number", v."title", v."imageUrl", v."sourcePath",
              v."publishedAt" AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'

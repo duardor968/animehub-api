@@ -51,7 +51,7 @@ describe.skipIf(!testUrl)(
            UNION ALL SELECT 'genre-link:' || "animeId" || ':' || "genreId", xmin::text FROM "${schema}"."AnimeGenre"
            UNION ALL SELECT 'genre:' || "slug", xmin::text FROM "${schema}"."Genre"
            UNION ALL SELECT 'category:' || "slug", xmin::text FROM "${schema}"."Category"
-           ORDER BY 1`,
+           ORDER BY 1 COLLATE "C"`,
         )
       ).rows;
     const reopen = () =>
