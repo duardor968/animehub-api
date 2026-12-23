@@ -1,14 +1,23 @@
-import { ConfigService } from '@nestjs/config';
+import { HttpException } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
+import { NestFastifyApplication } from '@nestjs/platform-fastify';
+import { Test } from '@nestjs/testing';
 import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Pool } from 'pg';
 import { beforeAll, afterAll, describe, it, expect, vi } from 'vitest';
+import { configureApp } from '../configure-app';
+import { createFastifyAdapter } from '../fastify-adapter';
+import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { RemoteEvents } from './remote-events';
+import { RemoteModule } from './remote.module';
 import { RemoteService } from './remote.service';
 
 const testUrl = process.env.TEST_DATABASE_URL;
+/** Four races each. */
+const REVOKE_ROUNDS = 25;
 const schema = `remote_test_${randomUUID().replaceAll('-', '')}`;
 describe.skipIf(!testUrl)(
   'Remote durable inbox / PostgreSQL isolated schema',
@@ -217,16 +226,76 @@ describe.skipIf(!testUrl)(
         [f.device.id, f.other.id].sort(),
       );
     });
-    it('revoke racing acknowledgement leaves either accepted or cancelled, never a revoked pending', async () => {
+    it('revoke racing acknowledgements always revokes and leaves each accepted or cancelled, never a revoked pending', async () => {
+      const race = async (fromBrowser: boolean) => {
+        const f = await setup();
+        const rows = [];
+        for (let n = 0; n < 3; n++)
+          rows.push(await api.create(f.dto, randomUUID(), f.sa));
+        const [revoked, ...accepted] = await Promise.allSettled([
+          fromBrowser
+            ? api.revoke(f.device.id, f.sa)
+            : api.revokeBrowser(f.session.id, f.da),
+          ...rows.map((row) => api.ack(row.id, { status: 'accepted' }, f.da)),
+        ]);
+        expect(revoked).toMatchObject({ status: 'fulfilled' });
+        // Whoever loses is told so; nobody gets an internal error.
+        for (const result of accepted)
+          if (result.status === 'rejected')
+            expect(result.reason).toBeInstanceOf(HttpException);
+        for (const row of rows)
+          expect(['accepted', 'cancelled']).toContain(
+            (await api.deviceRequest(row.id, f.da)).status,
+          );
+        expect((await api.devices(f.sa)).devices).toEqual([]);
+      };
+      for (let round = 0; round < REVOKE_ROUNDS; round++)
+        await Promise.all([race(true), race(false), race(true), race(false)]);
+    }, 60_000);
+    it('finishes and answers a revocation whose retry waits when the API shuts down', async () => {
       const f = await setup();
-      const row = await api.create(f.dto, randomUUID(), f.sa);
-      await Promise.allSettled([
-        api.ack(row.id, { status: 'accepted' }, f.da),
-        api.revoke(f.device.id, f.sa),
-      ]);
-      const stored = await api.deviceRequest(row.id, f.da);
-      expect(['accepted', 'cancelled']).toContain(stored.status);
+      const url = new URL(testUrl!);
+      url.searchParams.set('schema', schema);
+      const app = (
+        await Test.createTestingModule({
+          imports: [
+            ConfigModule.forRoot({
+              isGlobal: true,
+              ignoreEnvFile: true,
+              load: [() => ({ DATABASE_URL: url.toString() })],
+            }),
+            PrismaModule,
+            RemoteModule,
+          ],
+        }).compile()
+      ).createNestApplication<NestFastifyApplication>(createFastifyAdapter(), {
+        logger: false,
+      });
+      await configureApp(app);
+      await app.listen(0, '127.0.0.1');
+      const prisma = app.get(PrismaService);
+      const conflict = Object.assign(
+        new Error('conflict', { cause: { kind: 'TransactionWriteConflict' } }),
+        { name: 'DriverAdapterError' },
+      );
+      // Waits of 20, 40, 80, 160 and 320 ms before the one that succeeds.
+      vi.spyOn(Math, 'random').mockReturnValue(1);
+      const transaction = vi.spyOn(prisma, '$transaction');
+      for (let n = 0; n < 5; n++) transaction.mockRejectedValueOnce(conflict);
+      const answer = fetch(
+        `${await app.getUrl()}/api/v1/remote/links/${f.device.id}`,
+        { method: 'DELETE', headers: { authorization: f.sa } },
+      );
+      await vi.waitFor(() => expect(transaction).toHaveBeenCalled());
+      const closing = app.close();
+
+      expect((await answer).status).toBe(200);
+      // fetch keeps its connection open; the server would wait for it.
+      app.getHttpServer().closeAllConnections();
+      await closing;
+      expect(transaction).toHaveBeenCalledTimes(6);
       expect((await api.devices(f.sa)).devices).toEqual([]);
+      await prisma.$disconnect();
     });
     it('desktop can revoke only its own browser links and cancels pending atomically', async () => {
       const f = await setup();

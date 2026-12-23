@@ -6,6 +6,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   EMPTY,
   catchError,
@@ -35,6 +36,25 @@ const profileFingerprint = (profiles: DestinationProfileDto[]) =>
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   );
 type Tx = Prisma.TransactionClient;
+/** Times a write is tried while others keep winning the same rows. */
+const WRITE_ATTEMPTS = 10;
+/** The longest wait before a retry; all of them together stay under 3 s. */
+const WRITE_WAIT_MAX_MS = 500;
+/**
+ * Whether PostgreSQL refused the transaction because of a concurrent one, so
+ * that trying it again is right. Prisma gives its error code to a statement
+ * refused; a COMMIT refused arrives as the driver adapter's own error.
+ */
+function isWriteConflict(error: unknown) {
+  if (error instanceof Prisma.PrismaClientKnownRequestError)
+    return ['P2034', 'P2002'].includes(error.code);
+  return (
+    error instanceof Error &&
+    error.name === 'DriverAdapterError' &&
+    (error.cause as { kind?: unknown } | undefined)?.kind ===
+      'TransactionWriteConflict'
+  );
+}
 export function remoteToken(header: string | undefined) {
   if (!header || !/^Bearer [A-Za-z0-9_-]{43}$/.test(header))
     throw new UnauthorizedException();
@@ -87,21 +107,22 @@ export class RemoteService {
       ? { requests: rows.map(present) }
       : present(value);
   }
+  /**
+   * Runs `work` in a serializable transaction, again after each conflict. The
+   * waits are random and grow so that the writers that collided spread out.
+   */
   private async write<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
-    for (let attempt = 0; ; attempt++) {
+    for (let attempt = 1; ; attempt++) {
       try {
         return await this.db.$transaction(work, {
           isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
         });
       } catch (error) {
-        if (
-          attempt < 4 &&
-          error instanceof Prisma.PrismaClientKnownRequestError &&
-          ['P2034', 'P2002'].includes(error.code)
-        )
-          continue;
-        throw error;
+        if (attempt === WRITE_ATTEMPTS || !isWriteConflict(error)) throw error;
       }
+      await sleep(
+        Math.random() * Math.min(WRITE_WAIT_MAX_MS, 10 * 2 ** attempt),
+      );
     }
   }
   private async device(tx: Tx, authorization?: string) {
