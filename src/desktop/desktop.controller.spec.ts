@@ -124,7 +124,12 @@ describe('DesktopController HTTP boundary', () => {
 
   afterEach(() => {
     currentRow = releaseRow;
-    app.get(DesktopService).clearCache();
+    // Each test stubs its own stored release: forget the in-memory copy.
+    app
+      .get<DesktopService, { releaseCache: Map<string, unknown> }>(
+        DesktopService,
+      )
+      .releaseCache.clear();
     vi.unstubAllGlobals();
   });
 

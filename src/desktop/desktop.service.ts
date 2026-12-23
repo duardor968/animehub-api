@@ -238,14 +238,6 @@ export class DesktopService {
     private readonly config: ConfigService,
   ) {}
 
-  clearCache(channel?: string) {
-    if (channel) {
-      this.releaseCache.delete(channel);
-      return;
-    }
-    this.releaseCache.clear();
-  }
-
   async getLatest(
     channel: string = 'stable',
   ): Promise<DesktopReleaseResponseDto> {
