@@ -143,6 +143,23 @@ export function serializeDetail(anime: AnimeRecord): AnimeDetailDto {
   };
 }
 
+/**
+ * Compact form of a detail: drops the incoming edges whose source anime is
+ * already listed in `relations` (the reciprocal half of a pair), so each
+ * related anime appears once. The kind of a dropped edge is lost with it.
+ */
+export function withoutReciprocatedIncoming(
+  detail: AnimeDetailDto,
+): AnimeDetailDto {
+  const related = new Set(detail.relations.map(({ anime }) => anime.slug));
+  return {
+    ...detail,
+    incomingRelations: detail.incomingRelations.filter(
+      ({ anime }) => !related.has(anime.slug),
+    ),
+  };
+}
+
 function serializeRelation(relation: RelationRecord): RelationDto {
   const fallback: AnimeRecord = {
     sourceId: relation.targetSourceId ?? relation.targetSlug,
