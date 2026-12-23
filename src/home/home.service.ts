@@ -2,6 +2,7 @@ import {
   Injectable,
   Logger,
   OnModuleDestroy,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -14,6 +15,7 @@ import {
 } from '../common/serializers';
 import { summaryNeedsDetail } from '../projection/projection.service';
 import type { SourceHome } from '../source/source.types';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import {
   HomeStore,
@@ -41,6 +43,10 @@ export class HomeService implements OnModuleDestroy {
   constructor(
     private readonly store: HomeStore,
     private readonly source: AnimeAv1Service,
+    @Optional()
+    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
+      source,
+    ),
   ) {}
 
   onModuleDestroy() {
@@ -277,7 +283,7 @@ export class HomeService implements OnModuleDestroy {
         while (index < candidates.length && !signal.aborted) {
           const anime = candidates[index++];
           try {
-            const detail = await this.source.getAnime(anime.slug, signal);
+            const detail = await this.detailFlight.get(anime.slug, signal);
             signal.throwIfAborted();
             await this.store.enrichDetail(detail, lease, signal, deadline);
           } catch {

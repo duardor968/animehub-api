@@ -6,7 +6,10 @@ import {
   AnimeAv1Service,
 } from '../source/animeav1.service';
 import { ProjectionService } from './projection.service';
-import { DetailRefreshScheduler } from './detail-refresh.scheduler';
+import {
+  DETAIL_REFRESH_STARTUP_DELAY_MS,
+  DetailRefreshScheduler,
+} from './detail-refresh.scheduler';
 
 // The pauses resolve at once; each is recorded.
 const pause = vi.hoisted(() => vi.fn(() => Promise.resolve()));
@@ -55,14 +58,7 @@ describe('detail refresh over the whole catalog', () => {
           availability: 'AVAILABLE',
           OR: [
             { detailFetchedAt: null },
-            {
-              status: { not: 'AIRING' },
-              nextRefreshAt: { lte: expect.any(Date) as unknown },
-            },
-            {
-              status: 'AIRING',
-              detailFetchedAt: { lte: expect.any(Date) as unknown },
-            },
+            { nextRefreshAt: { lte: expect.any(Date) as unknown } },
           ],
         },
         orderBy: [
@@ -110,5 +106,34 @@ describe('detail refresh over the whole catalog', () => {
     await h.scheduler.onModuleDestroy();
     await pending;
     expect(h.projection.upsertDetail).not.toHaveBeenCalled();
+  });
+
+  it('staggers initial startup and cancels cleanly if destroyed before firing', async () => {
+    vi.useFakeTimers();
+    try {
+      const findMany = vi.fn().mockResolvedValue([]);
+      const scheduler = new DetailRefreshScheduler(
+        new ConfigService({ JOBS_ENABLED: 'true' }),
+        { anime: { findMany } } as unknown as PrismaService,
+        { getAnime: vi.fn() } as unknown as AnimeAv1Service,
+        {
+          upsertDetail: vi.fn(),
+          markNotFound: vi.fn(),
+        } as unknown as ProjectionService,
+      );
+
+      scheduler.onModuleInit();
+      expect(findMany).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(DETAIL_REFRESH_STARTUP_DELAY_MS - 1);
+      expect(findMany).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(findMany).toHaveBeenCalledTimes(1);
+
+      await scheduler.onModuleDestroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -3,10 +3,12 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PrismaService } from '../prisma/prisma.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
@@ -18,13 +20,12 @@ const BUDGET_MS = 2 * 60_000;
 const BATCH_SIZE = 20;
 /** Pause after every source request: one at a time, never back to back. */
 const SOURCE_GAP_MS = 1_000;
-const DAY_MS = 86_400_000;
+export const DETAIL_REFRESH_STARTUP_DELAY_MS = 20_000;
 
 /**
  * Keeps the detail (status, genres, dates, score, votes, episodes and
  * relations) of every available anime: the never fetched first, then those
- * due at their status's cadence. Airing series are renewed once a day here;
- * their pages, the schedule and the home renew them sooner while watched.
+ * due at their status's cadence (including AIRING at its 15-minute TTL).
  */
 @Injectable()
 export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
@@ -40,11 +41,18 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly source: AnimeAv1Service,
     private readonly projection: ProjectionService,
+    @Optional()
+    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
+      source,
+    ),
   ) {}
 
   onModuleInit() {
-    if (this.config.get<string>('JOBS_ENABLED', 'true') !== 'false')
+    if (this.config.get<string>('JOBS_ENABLED', 'true') === 'false') return;
+    this.timer = setTimeout(() => {
       void this.run();
+    }, DETAIL_REFRESH_STARTUP_DELAY_MS);
+    this.timer.unref?.();
   }
 
   async onModuleDestroy() {
@@ -76,14 +84,7 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
           where: {
             slug: { notIn: [...this.retries.keys()] },
             availability: 'AVAILABLE',
-            OR: [
-              { detailFetchedAt: null },
-              { status: { not: 'AIRING' }, nextRefreshAt: { lte: now } },
-              {
-                status: 'AIRING',
-                detailFetchedAt: { lte: new Date(now.getTime() - DAY_MS) },
-              },
-            ],
+            OR: [{ detailFetchedAt: null }, { nextRefreshAt: { lte: now } }],
           },
           orderBy: [
             { detailFetchedAt: { sort: 'asc', nulls: 'first' } },
@@ -95,7 +96,7 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
         if (candidates.length === 0) return;
         for (const { slug } of candidates) {
           try {
-            const detail = await this.source.getAnime(slug, signal);
+            const detail = await this.detailFlight.get(slug, signal);
             signal.throwIfAborted();
             await this.projection.upsertDetail(detail);
           } catch (error) {

@@ -7,6 +7,7 @@ import { AnimeAv1Service } from '../source/animeav1.service';
 import { SOURCE_WAIT_MS } from '../source/source-wait';
 import type { SourceCatalog } from '../source/source.types';
 import {
+  CATALOG_DETAIL_CONCURRENCY,
   catalogYearRange,
   CatalogService,
   isDegenerateCatalogPage,
@@ -602,5 +603,72 @@ describe('CatalogService search refresh', () => {
 
     expect(h.source.getCatalog).toHaveBeenCalledOnce();
     expect(h.source.getAnime).not.toHaveBeenCalled();
+  });
+
+  it('caps parallel getAnime calls per search refresh at CATALOG_DETAIL_CONCURRENCY', async () => {
+    const results = Array.from({ length: 10 }, (_, i) => summary(`new-${i}`));
+    const h = harness(results);
+    let inFlight = 0;
+    let maxInFlight = 0;
+    h.source.getAnime.mockImplementation(async (slug: string) => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+      inFlight -= 1;
+      return summary(slug);
+    });
+
+    await h.service.getCatalog({ page: 1, search: 'many' });
+
+    expect(h.source.getAnime).toHaveBeenCalledTimes(10);
+    expect(maxInFlight).toBeLessThanOrEqual(CATALOG_DETAIL_CONCURRENCY);
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(CATALOG_DETAIL_CONCURRENCY).toBeLessThanOrEqual(4);
+  });
+
+  it('caches Category and Genre lists in memory so a second request does not hit the DB', async () => {
+    const snapshot = {
+      id: 'cached',
+      items: [],
+      totalPages: 1,
+      totalRecords: 0,
+      fetchedAt: new Date(),
+      nextRefreshAt: new Date(Date.now() + 30 * 60_000),
+    };
+    const prisma = {
+      snapshot: { findUnique: vi.fn(() => Promise.resolve(snapshot)) },
+      anime: {
+        aggregate: vi.fn(() =>
+          Promise.resolve({
+            _min: { startDate: null },
+            _max: { startDate: null },
+          }),
+        ),
+      },
+      category: {
+        findMany: vi.fn(() =>
+          Promise.resolve([{ sourceId: '1', name: 'TV Anime', slug: 'tv' }]),
+        ),
+      },
+      genre: {
+        findMany: vi.fn(() =>
+          Promise.resolve([{ sourceId: '2', name: 'Acción', slug: 'accion' }]),
+        ),
+      },
+    };
+    const service = new CatalogService(
+      config,
+      prisma as unknown as PrismaService,
+      {} as ProjectionService,
+      {} as AnimeAv1Service,
+    );
+
+    const first = await service.getCatalog({ page: 1, search: 'cached' });
+    const second = await service.getCatalog({ page: 1, search: 'cached' });
+
+    expect(first.meta.categories).toEqual(second.meta.categories);
+    expect(first.meta.genres).toEqual(second.meta.genres);
+    expect(prisma.category.findMany).toHaveBeenCalledTimes(1);
+    expect(prisma.genre.findMany).toHaveBeenCalledTimes(1);
   });
 });

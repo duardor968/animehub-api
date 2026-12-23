@@ -2,12 +2,14 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { AnimeResponseDto, EpisodePageResponseDto } from '../common/contracts';
 import { serializeDetail, serializeEpisode } from '../common/serializers';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
@@ -27,6 +29,14 @@ const detailInclude = {
   },
 };
 
+const ensureSelect = {
+  id: true,
+  title: true,
+  availability: true,
+  detailFetchedAt: true,
+  nextRefreshAt: true,
+} as const;
+
 @Injectable()
 export class AnimeService {
   private readonly logger = new Logger(AnimeService.name);
@@ -36,6 +46,10 @@ export class AnimeService {
     private readonly prisma: PrismaService,
     private readonly projection: ProjectionService,
     private readonly source: AnimeAv1Service,
+    @Optional()
+    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
+      source,
+    ),
   ) {}
 
   async getAnime(slug: string): Promise<AnimeResponseDto> {
@@ -143,9 +157,27 @@ export class AnimeService {
     };
   }
 
-  async ensureAnime(slug: string) {
-    await this.getAnime(slug);
-    return this.prisma.anime.findUniqueOrThrow({ where: { slug } });
+  async ensureAnime(slug: string): Promise<{ id: string; title: string }> {
+    const deadline = sourceDeadline();
+    const find = () =>
+      this.prisma.anime.findUnique({ where: { slug }, select: ensureSelect });
+    let anime = await find();
+    if (!anime) {
+      await this.fetchUnknown(slug, deadline);
+      anime = await find();
+    } else if (!anime.detailFetchedAt) {
+      await this.refreshWithin(slug, deadline);
+      anime = await find();
+    } else if (anime.nextRefreshAt <= new Date()) {
+      this.refreshInBackground(slug, 'expired detail');
+    }
+    if (!anime) throw new NotFoundException('Anime not found.');
+    if (anime.availability === 'UNAVAILABLE') {
+      throw new NotFoundException(
+        'Anime is no longer available at the source.',
+      );
+    }
+    return { id: anime.id, title: anime.title };
   }
 
   private refresh(slug: string) {
@@ -153,7 +185,7 @@ export class AnimeService {
     if (active) return active;
     const promise = (async () => {
       try {
-        const source = await this.source.getAnime(slug);
+        const source = await this.detailFlight.get(slug);
         await this.projection.upsertDetail(source);
       } catch (error) {
         if (error instanceof AnimeAv1NotFoundError) {

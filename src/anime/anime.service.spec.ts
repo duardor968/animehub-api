@@ -77,20 +77,28 @@ function createHarness(options: HarnessOptions = {}) {
     backdropUrl: sourceDetail.backdropUrl,
     status: options.status ?? 'AIRING',
     category: null,
+    genres: [],
+    incomingRelations: [],
     startDate: sourceDetail.startDate,
+    endDate: null,
+    nextEpisodeAt: options.nextEpisodeAt ?? null,
+    episodeCount: sourceDetail.episodeCount,
+    score: null,
+    votes: null,
+    alternativeTitle: null,
+    trailerUrl: null,
     mature: false,
     availability: 'AVAILABLE',
     detailFetchedAt:
       options.detailed === false ? null : new Date(Date.now() - 20 * 60_000),
     lastFetchedAt: new Date(Date.now() - 20 * 60_000),
     nextRefreshAt: options.nextRefreshAt ?? new Date(Date.now() - 60_000),
-    nextEpisodeAt: options.nextEpisodeAt ?? null,
     outgoingRelations: [],
   };
   let episodes = (options.initialEpisodes ?? [cachedEpisode]).map(
     toEpisodeRecord,
   );
-  const cached = options.cached ?? true;
+  let cached = options.cached ?? true;
   const prisma = {
     anime: {
       findUnique: vi.fn(() => Promise.resolve(cached ? anime : null)),
@@ -111,7 +119,9 @@ function createHarness(options: HarnessOptions = {}) {
   const source = { getAnime: vi.fn<() => Promise<SourceAnimeDetail>>() };
   const projection = {
     upsertDetail: vi.fn((detail: SourceAnimeDetail) => {
+      cached = true;
       anime.status = detail.status;
+      anime.detailFetchedAt = new Date();
       anime.nextRefreshAt = new Date(Date.now() + 15 * 60_000);
       anime.nextEpisodeAt = detail.nextEpisodeAt;
       for (const episode of detail.episodes) {
@@ -318,5 +328,93 @@ describe('AnimeService source deadline', () => {
 
     expect(response?.data.map((episode) => episode.number)).toEqual([8]);
     expect(source.getAnime).toHaveBeenCalledOnce();
+  });
+});
+
+describe('AnimeService stale-while-revalidate and lightweight ensureAnime', () => {
+  it('fetches synchronously on first-ever getAnime call', async () => {
+    const { service, source } = createHarness({ cached: false });
+    source.getAnime.mockResolvedValue(sourceDetail);
+
+    const response = await service.getAnime('airing-show');
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    expect(response.data.slug).toBe('airing-show');
+    expect(response.meta.stale).toBe(false);
+  });
+
+  it('serves stale detail immediately while refreshing in the background', async () => {
+    const { service, source } = createHarness({
+      nextRefreshAt: new Date(Date.now() - 60_000),
+    });
+    let resolveSource!: (detail: SourceAnimeDetail) => void;
+    source.getAnime.mockImplementation(
+      () =>
+        new Promise<SourceAnimeDetail>((resolve) => {
+          resolveSource = resolve;
+        }),
+    );
+
+    const response = await service.getAnime('airing-show');
+
+    expect(response.data.slug).toBe('airing-show');
+    expect(response.meta.stale).toBe(true);
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+    resolveSource(sourceDetail);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  });
+
+  it('ensureAnime selects only resolve fields without relations or repeated findUniqueOrThrow', async () => {
+    const { service, prisma, source } = createHarness({
+      nextRefreshAt: new Date(Date.now() + 60_000),
+    });
+
+    const result = await service.ensureAnime('airing-show');
+
+    expect(result).toEqual({ id: 'db-anime', title: 'Airing Show' });
+    expect(prisma.anime.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.anime.findUnique).toHaveBeenCalledWith({
+      where: { slug: 'airing-show' },
+      select: {
+        id: true,
+        title: true,
+        availability: true,
+        detailFetchedAt: true,
+        nextRefreshAt: true,
+      },
+    });
+    expect(prisma.anime.findUniqueOrThrow).not.toHaveBeenCalled();
+    expect(source.getAnime).not.toHaveBeenCalled();
+  });
+
+  it('ensureAnime waits on first-ever fetch and serves stale in background once detailed', async () => {
+    const cold = createHarness({ cached: false });
+    cold.source.getAnime.mockResolvedValue(sourceDetail);
+
+    const first = await cold.service.ensureAnime('airing-show');
+    expect(first).toEqual({ id: 'db-anime', title: 'Airing Show' });
+    expect(cold.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(cold.prisma.anime.findUniqueOrThrow).not.toHaveBeenCalled();
+
+    const stale = createHarness({
+      nextRefreshAt: new Date(Date.now() - 60_000),
+    });
+    let resolveSource!: (detail: SourceAnimeDetail) => void;
+    stale.source.getAnime.mockImplementation(
+      () =>
+        new Promise<SourceAnimeDetail>((resolve) => {
+          resolveSource = resolve;
+        }),
+    );
+
+    const second = await stale.service.ensureAnime('airing-show');
+    expect(second).toEqual({ id: 'db-anime', title: 'Airing Show' });
+    expect(stale.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(stale.prisma.anime.findUnique).toHaveBeenCalledTimes(1);
+    expect(stale.prisma.anime.findUniqueOrThrow).not.toHaveBeenCalled();
+
+    resolveSource(sourceDetail);
+    await new Promise<void>((resolve) => setImmediate(resolve));
   });
 });

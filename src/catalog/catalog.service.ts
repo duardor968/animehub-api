@@ -1,15 +1,18 @@
 import {
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
+import pLimit from 'p-limit';
 import { Prisma } from '../generated/prisma/client';
 import { SnapshotKind } from '../generated/prisma/enums';
 import {
   AnimeSummaryDto,
   CatalogResponseDto,
+  CategoryDto,
   SuggestionResponseDto,
 } from '../common/contracts';
 import {
@@ -27,6 +30,7 @@ import {
   ANIMEAV1_CATALOG_PAGE_SIZE,
   isCatalogCapped,
 } from '../source/animeav1.constants';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { waitForSource } from '../source/source-wait';
 import { catalogListing } from './catalog-listing';
@@ -51,6 +55,8 @@ export function isDegenerateCatalogPage(
 export const CATALOG_PASS_KEY = 'catalog:pass';
 
 const SEARCH_TTL_MINUTES = 30;
+const TAXONOMY_TTL_MS = SEARCH_TTL_MINUTES * 60_000;
+export const CATALOG_DETAIL_CONCURRENCY = 4;
 /**
  * A search page stored longer ago than this is renewed before answering,
  * within the request's deadline: a quiet query would otherwise hand its next
@@ -60,6 +66,7 @@ const SEARCH_TTL_MINUTES = 30;
 const SEARCH_MAX_SERVED_AGE_MS = 2 * SEARCH_TTL_MINUTES * 60_000;
 
 type StoredYears = { min: Date | null; max: Date | null };
+type CachedTaxonomy = { categories: CategoryDto[]; genres: CategoryDto[] };
 
 /** Years the catalog filter offers: those of the anime stored. */
 export function catalogYearRange(stored: StoredYears): [number, number] {
@@ -82,9 +89,11 @@ export class CatalogService {
   private readonly logger = new Logger(CatalogService.name);
   private readonly refreshes = new Map<string, Promise<void>>();
   private readonly schema: Prisma.Sql;
-  // Every query reports the same years: read from the stored anime, shared
-  // until a refresh stores more or a TTL passes.
+  // Every query reports the same years and taxonomy: read from Postgres and
+  // shared in memory until a refresh stores more or the TTL passes.
   private storedYears: { value: Promise<StoredYears>; at: number } | null =
+    null;
+  private taxonomy: { value: Promise<CachedTaxonomy>; at: number } | null =
     null;
 
   constructor(
@@ -92,6 +101,10 @@ export class CatalogService {
     private readonly prisma: PrismaService,
     private readonly projection: ProjectionService,
     private readonly source: AnimeAv1Service,
+    @Optional()
+    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
+      source,
+    ),
   ) {
     const schema =
       databaseSchema(config.getOrThrow<string>('DATABASE_URL')) ?? 'public';
@@ -203,17 +216,16 @@ export class CatalogService {
     >,
     freshness: Freshness,
   ): Promise<CatalogResponseDto> {
-    const [categories, genres, storedYears] = await Promise.all([
-      this.prisma.category.findMany(),
-      this.prisma.genre.findMany(),
+    const [{ categories, genres }, storedYears] = await Promise.all([
+      this.loadTaxonomy(),
       this.loadStoredYears(),
     ]);
     return {
       data,
       meta: {
         ...counts,
-        categories: sortByName(categories.map(serializeCategory)),
-        genres: sortByName(genres.map(serializeCategory)),
+        categories,
+        genres,
         years: catalogYearRange(storedYears),
         fetchedAt: freshness.fetchedAt.toISOString(),
         nextRefreshAt: freshness.nextRefreshAt.toISOString(),
@@ -252,6 +264,7 @@ export class CatalogService {
       const stored = await this.projection.findStored(
         source.results.map((entry) => entry.id),
       );
+      const detailLimit = pLimit(CATALOG_DETAIL_CONCURRENCY);
       const anime = await Promise.all(
         source.results.map(async (entry) => {
           if (!summaryNeedsDetail(entry, stored.get(entry.id))) {
@@ -259,7 +272,7 @@ export class CatalogService {
           }
           let detail;
           try {
-            detail = await this.source.getAnime(entry.slug);
+            detail = await detailLimit(() => this.detailFlight.get(entry.slug));
           } catch {
             return this.projection.upsertAnime(entry);
           }
@@ -276,8 +289,11 @@ export class CatalogService {
           totalRecords: source.totalRecords,
         },
       );
-      // The anime just stored may widen the years.
+      // The anime and taxonomy just stored may widen the filters.
       this.storedYears = null;
+      if (source.categories.length > 0 || source.genres.length > 0) {
+        this.taxonomy = null;
+      }
     })();
     // Logged once per flight, whether a request waited for it or not.
     void promise.catch((error: unknown) =>
@@ -306,6 +322,24 @@ export class CatalogService {
       snapshot.totalPages,
       requestedPage,
     );
+  }
+
+  private loadTaxonomy() {
+    if (!this.taxonomy || Date.now() - this.taxonomy.at > TAXONOMY_TTL_MS) {
+      const value = Promise.all([
+        this.prisma.category.findMany(),
+        this.prisma.genre.findMany(),
+      ]).then(([categories, genres]) => ({
+        categories: sortByName(categories.map(serializeCategory)),
+        genres: sortByName(genres.map(serializeCategory)),
+      }));
+      // A failed read is retried by the next request, not shared.
+      void value.catch(() => {
+        if (this.taxonomy?.value === value) this.taxonomy = null;
+      });
+      this.taxonomy = { value, at: Date.now() };
+    }
+    return this.taxonomy.value;
   }
 
   private loadStoredYears() {
