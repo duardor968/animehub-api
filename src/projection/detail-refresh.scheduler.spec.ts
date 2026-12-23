@@ -8,6 +8,7 @@ import {
 import { ProjectionService } from './projection.service';
 import {
   DETAIL_REFRESH_STARTUP_DELAY_MS,
+  DUE_PREMIERE_COOLDOWN_MS,
   DetailRefreshScheduler,
 } from './detail-refresh.scheduler';
 
@@ -65,6 +66,7 @@ describe('detail refresh over the whole catalog', () => {
             {
               status: { in: ['UPCOMING', 'PAUSED'] },
               nextEpisodeAt: { lte: expect.any(Date) as unknown },
+              detailFetchedAt: { lte: expect.any(Date) as unknown },
             },
             {
               status: 'AIRING',
@@ -89,6 +91,15 @@ describe('detail refresh over the whole catalog', () => {
 
     expect(h.projection.markNotFound).toHaveBeenCalledWith('gone');
     expect(h.projection.upsertDetail).toHaveBeenCalledTimes(1);
+    expect(h.prisma.anime.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          slug: { notIn: ['gone', 'broken', 'fine'] },
+        }) as unknown,
+      }),
+    );
+    // On the next pass only the backed-off failures remain excluded.
+    await h.scheduler.refreshDue();
     expect(h.prisma.anime.findMany).toHaveBeenLastCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
@@ -143,6 +154,113 @@ describe('detail refresh over the whole catalog', () => {
       expect(findMany).toHaveBeenCalledTimes(1);
 
       await scheduler.onModuleDestroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cools down a stuck due premiere across passes and never fetches a slug twice in one pass', async () => {
+    vi.useFakeTimers();
+    try {
+      const start = new Date('2026-12-23T12:00:00.000Z');
+      vi.setSystemTime(start);
+      const row = {
+        slug: 'delayed-premiere',
+        availability: 'AVAILABLE',
+        status: 'UPCOMING',
+        nextEpisodeAt: new Date(start.getTime() - 2 * 60 * 60_000),
+        detailFetchedAt: new Date(start.getTime() - 2 * 60 * 60_000),
+        nextRefreshAt: new Date(start.getTime() + 4 * 60 * 60_000),
+      };
+      const matches = (where: {
+        slug: { notIn: string[] };
+        OR: Array<{
+          detailFetchedAt?: null | { lte: Date };
+          status?: string | { not?: string; in?: string[] };
+          nextRefreshAt?: { lte: Date };
+          nextEpisodeAt?: { lte: Date };
+        }>;
+      }) => {
+        if (where.slug.notIn.includes(row.slug)) return false;
+        return where.OR.some((clause) => {
+          if (clause.detailFetchedAt === null) {
+            return row.detailFetchedAt === null;
+          }
+          if (
+            clause.status &&
+            typeof clause.status === 'object' &&
+            clause.status.not === 'AIRING' &&
+            clause.nextRefreshAt
+          ) {
+            return (
+              row.status !== 'AIRING' &&
+              row.nextRefreshAt <= clause.nextRefreshAt.lte
+            );
+          }
+          if (
+            clause.status &&
+            typeof clause.status === 'object' &&
+            clause.status.in &&
+            clause.nextEpisodeAt &&
+            clause.detailFetchedAt
+          ) {
+            return (
+              clause.status.in.includes(row.status) &&
+              row.nextEpisodeAt <= clause.nextEpisodeAt.lte &&
+              row.detailFetchedAt <= clause.detailFetchedAt.lte
+            );
+          }
+          if (clause.status === 'AIRING' && clause.detailFetchedAt) {
+            return (
+              row.status === 'AIRING' &&
+              row.detailFetchedAt <= clause.detailFetchedAt.lte
+            );
+          }
+          return false;
+        });
+      };
+
+      const findMany = vi.fn(
+        ({ where }: { where: Parameters<typeof matches>[0] }) =>
+          Promise.resolve(matches(where) ? [{ slug: row.slug }] : []),
+      );
+      const source = {
+        getAnime: vi.fn((slug: string) =>
+          Promise.resolve({ slug, relations: [] }),
+        ),
+      };
+      const projection = {
+        // Source still reports the same past nextEpisodeAt and UPCOMING status.
+        upsertDetail: vi.fn(() => {
+          const now = new Date();
+          row.detailFetchedAt = now;
+          row.nextRefreshAt = new Date(now.getTime() + 6 * 60 * 60_000);
+          return Promise.resolve({});
+        }),
+        markNotFound: vi.fn(),
+      };
+      const scheduler = new DetailRefreshScheduler(
+        new ConfigService({ JOBS_ENABLED: 'false' }),
+        { anime: { findMany } } as unknown as PrismaService,
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      );
+
+      // First pass fetches it once and exits without looping.
+      await scheduler.refreshDue();
+      expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+      // Consecutive passes inside the cooldown window make zero upstream calls.
+      vi.advanceTimersByTime(5 * 60_000);
+      await scheduler.refreshDue();
+      vi.advanceTimersByTime(DUE_PREMIERE_COOLDOWN_MS - 5 * 60_000 - 1_000);
+      await scheduler.refreshDue();
+      expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+      // Once the cooldown elapses, the next pass checks it once again.
+      vi.advanceTimersByTime(1_000);
+      await scheduler.refreshDue();
+      expect(source.getAnime).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }

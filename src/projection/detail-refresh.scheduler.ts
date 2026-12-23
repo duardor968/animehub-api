@@ -21,6 +21,8 @@ const BATCH_SIZE = 20;
 /** Pause after every source request: one at a time, never back to back. */
 const SOURCE_GAP_MS = 1_000;
 const DAY_MS = 86_400_000;
+// Cooldown between retries of a due premiere whose source nextDate stays in the past.
+export const DUE_PREMIERE_COOLDOWN_MS = 60 * 60_000;
 export const DETAIL_REFRESH_STARTUP_DELAY_MS = 20_000;
 
 /**
@@ -77,15 +79,17 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
     this.controller = controller;
     const { signal } = controller;
     const timeout = setTimeout(() => controller.abort(), BUDGET_MS);
+    const processed = new Set<string>();
     try {
       for (;;) {
         const now = new Date();
         for (const [slug, retryAt] of this.retries) {
           if (retryAt <= now.getTime()) this.retries.delete(slug);
         }
+        const excluded = [...new Set([...this.retries.keys(), ...processed])];
         const candidates = await this.prisma.anime.findMany({
           where: {
-            slug: { notIn: [...this.retries.keys()] },
+            slug: { notIn: excluded },
             availability: 'AVAILABLE',
             OR: [
               { detailFetchedAt: null },
@@ -93,6 +97,9 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
               {
                 status: { in: ['UPCOMING', 'PAUSED'] },
                 nextEpisodeAt: { lte: now },
+                detailFetchedAt: {
+                  lte: new Date(now.getTime() - DUE_PREMIERE_COOLDOWN_MS),
+                },
               },
               {
                 status: 'AIRING',
@@ -109,6 +116,7 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
         });
         if (candidates.length === 0) return;
         for (const { slug } of candidates) {
+          processed.add(slug);
           try {
             const detail = await this.detailFlight.get(slug, signal);
             signal.throwIfAborted();
