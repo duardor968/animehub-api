@@ -298,6 +298,36 @@ describe.skipIf(!testUrl)(
       ).toBe(2);
     });
 
+    it('has a connection for each user that can coincide: the refresh, a visitor and the schedule', async () => {
+      await publish();
+      await prisma.homeRefreshLease.deleteMany();
+      const lease = (await first.acquire())!;
+      const connection = await admin.connect();
+      try {
+        await connection.query('BEGIN');
+        // Holds the refresh's transaction and both reads for longer than a
+        // read waits for a connection.
+        await connection.query(
+          `LOCK TABLE "${schema}"."HomeRefreshLease", "${schema}"."Snapshot" IN ACCESS EXCLUSIVE MODE`,
+        );
+        const working = Promise.allSettled([
+          first.release(lease, false),
+          first.read(),
+          first.read(),
+        ]);
+        await new Promise((done) => setTimeout(done, 800));
+        await connection.query('COMMIT');
+        expect((await working).map(({ status }) => status)).toEqual([
+          'fulfilled',
+          'fulfilled',
+          'fulfilled',
+        ]);
+      } finally {
+        await connection.query('ROLLBACK');
+        connection.release();
+      }
+    });
+
     it('bounds a blocked SQL read and cancels it on the PostgreSQL server', async () => {
       await publish();
       const connection = await admin.connect();

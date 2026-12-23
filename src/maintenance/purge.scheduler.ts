@@ -25,8 +25,10 @@ export const SEARCH_RETENTION_MS = 24 * HOUR_MS;
  */
 export const DOWNLOAD_JOB_RETENTION_MS = 6 * HOUR_MS;
 /**
- * A remote request the PC accepted, refused or the browser cancelled stays
- * in the browser's history for this long; pending ones wait for the PC.
+ * A remote request stays in the browser's history for this long after it was
+ * sent (the table has no date of the answer), if the PC accepted or refused
+ * it or the browser cancelled it; pending ones wait for the PC. One answered
+ * later than that goes in the next purge.
  */
 export const REMOTE_REQUEST_RETENTION_MS = 30 * 24 * HOUR_MS;
 /**
@@ -59,8 +61,8 @@ interface Purgeable<Where> {
 /**
  * Deletes, every 6 hours, the rows nothing reads any more: stored search
  * pages long past their renewal (never the record of the catalog pass),
- * expired download jobs with their items, and old answered remote
- * requests. Each delete is idempotent, so replicas need no lease.
+ * expired download jobs with their items, and answered remote requests
+ * sent long ago. Each delete is idempotent, so replicas need no lease.
  */
 @Injectable()
 export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {

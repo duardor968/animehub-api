@@ -39,9 +39,10 @@ export class HomeStore implements OnModuleDestroy {
   ) {
     this.client = new PrismaClient({
       adapter: createPrismaAdapter(config, {
-        // A read beside the refresh's two detail writers, each in its own
-        // transaction: with fewer, a read would queue behind them and fail
-        // past the 500 ms below.
+        // One for each user that can coincide: the refresh's transaction, a
+        // visitor's read (HomeService shares one) and the schedule's read.
+        // With fewer, a read behind a publication, which may last seconds,
+        // would queue for the other read's and fail past the 500 ms below.
         max: 3,
         connectionTimeoutMillis: 500,
         query_timeout: 1_500,
