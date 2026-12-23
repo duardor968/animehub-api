@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { Agent, get } from 'node:http';
+import { createServer } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { performance } from 'node:perf_hooks';
 
@@ -9,13 +11,25 @@ if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(database).hostname)) {
 }
 
 const port = process.env.SHUTDOWN_TEST_PORT ?? '18080';
+// A source that never answers: the request asked of it is still waiting when
+// the API stops, and its client keeps the connection open afterwards.
+let asked;
+const sourceAsked = new Promise((resolve) => (asked = resolve));
+const source = createServer((socket) => {
+  socket.on('error', () => undefined);
+  socket.on('data', (chunk) => {
+    if (String(chunk).includes('/media/shutdown-check')) asked();
+  });
+});
+await new Promise((resolve) => source.listen(0, '127.0.0.1', resolve));
+source.unref();
 const child = spawn(process.execPath, ['dist/main.js'], {
   env: {
     ...process.env,
     DATABASE_URL: database,
     PORT: port,
     JOBS_ENABLED: 'true',
-    ANIMEAV1_BASE_URL: 'http://127.0.0.1:9',
+    ANIMEAV1_BASE_URL: `http://127.0.0.1:${source.address().port}`,
     LOG_LEVEL: 'silent',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -54,6 +68,17 @@ try {
     await delay(100);
   }
   if (!ready) throw new Error('API did not become ready');
+  const answered = new Promise((resolve, reject) => {
+    get(
+      {
+        port,
+        path: '/api/v1/anime/shutdown-check',
+        agent: new Agent({ keepAlive: true }),
+      },
+      (response) => response.resume().on('end', resolve),
+    ).on('error', reject);
+  });
+  await sourceAsked;
   const started = performance.now();
   child.kill('SIGTERM');
   const timeout = new AbortController();
@@ -68,6 +93,7 @@ try {
   } finally {
     timeout.abort();
   }
+  await answered;
   if (result.code !== 0 && result.signal !== 'SIGTERM') {
     throw new Error(`Unexpected API exit: ${JSON.stringify(result)}`);
   }

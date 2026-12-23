@@ -1,6 +1,7 @@
 import { FastifyAdapter } from '@nestjs/platform-fastify';
 import {
   LogController,
+  type FastifyInstance,
   type FastifyError,
   type FastifyReply,
   type FastifyRequest,
@@ -53,6 +54,24 @@ export function isLivenessCheck(request: {
   return request.routeOptions?.url === '/api/v1/health/live';
 }
 
+/**
+ * A connection that is answering when the server starts to close is left open
+ * by Node once it finishes, up to the 72 s of the keep-alive timeout, and
+ * holds the process: close it as soon as it is idle.
+ */
+function closeConnectionsOnceIdle(fastify: FastifyInstance) {
+  let closing = false;
+  fastify.addHook('preClose', (done) => {
+    closing = true;
+    done();
+  });
+  fastify.addHook('onResponse', (_request, _reply, done) => {
+    done();
+    // The connection counts as idle after this event.
+    if (closing) setImmediate(() => fastify.server.closeIdleConnections());
+  });
+}
+
 export function createFastifyAdapter(logging = false): FastifyAdapter {
   const adapter = new FastifyAdapter({
     // The router rejects a malformed URL (400) or an over-long parameter (414)
@@ -93,5 +112,6 @@ export function createFastifyAdapter(logging = false): FastifyAdapter {
     reply.header('Cache-Control', API_CACHE_CONTROL);
     done();
   });
+  closeConnectionsOnceIdle(adapter.getInstance());
   return adapter;
 }

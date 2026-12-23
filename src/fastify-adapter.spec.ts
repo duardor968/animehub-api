@@ -1,3 +1,5 @@
+import { Agent, get } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { FastifyAdapter } from '@nestjs/platform-fastify';
 import { vi } from 'vitest';
 import {
@@ -114,4 +116,39 @@ describe('TRUST_PROXY', () => {
       }
     },
   );
+});
+
+describe('shutting down', () => {
+  it('closes a connection that was answering once it is idle, whole answer first', async () => {
+    const adapter = createFastifyAdapter();
+    const server = adapter.getInstance();
+    let answer = () => {};
+    const release = new Promise<void>((resolve) => (answer = resolve));
+    let arrived = () => {};
+    const asked = new Promise<void>((resolve) => (arrived = resolve));
+    server.get('/slow', async () => {
+      arrived();
+      await release;
+      return { done: true };
+    });
+    await server.listen({ port: 0, host: '127.0.0.1' });
+    const { port } = server.server.address() as AddressInfo;
+    const agent = new Agent({ keepAlive: true });
+    const body = new Promise<string>((resolve) => {
+      get({ port, path: '/slow', agent }, (response) => {
+        response.setEncoding('utf8');
+        let text = '';
+        response.on('data', (chunk: string) => (text += chunk));
+        response.on('end', () => resolve(text));
+      });
+    });
+    await asked;
+    const closed = adapter.close();
+    // Closing began, and with it Node's only look for idle connections.
+    await vi.waitFor(() => expect(server.server.listening).toBe(false));
+    answer();
+    expect(await body).toBe('{"done":true}');
+    await closed;
+    agent.destroy();
+  });
 });
