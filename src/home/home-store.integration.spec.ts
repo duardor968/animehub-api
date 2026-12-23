@@ -267,56 +267,6 @@ describe.skipIf(!testUrl)(
       expect(await second.read()).toEqual(before);
     });
 
-    it('serves published core during enrichment and preserves known optional metadata', async () => {
-      const lease = (await first.acquire())!;
-      await first.publish(
-        feed(),
-        'full',
-        lease,
-        new AbortController().signal,
-        Date.now() + 15_000,
-        false,
-      );
-      const before = await second.read();
-      expect(before).toHaveLength(3);
-      expect(await second.acquire()).toBeNull();
-      await prisma.anime.update({
-        where: { sourceId: anime.id },
-        data: {
-          trailerUrl: 'https://www.youtube.com/watch?v=test',
-          episodeCount: 12,
-        },
-      });
-      await first.enrichDetail(
-        {
-          ...anime,
-          synopsis: null,
-          alternativeTitle: null,
-          trailerUrl: null,
-          endDate: null,
-          nextEpisodeAt: null,
-          episodeCount: null,
-          score: null,
-          votes: null,
-          episodes: [],
-          relations: [],
-        },
-        lease,
-        new AbortController().signal,
-        Date.now() + 15_000,
-      );
-      const after = await second.read();
-      const record = after[0].items[0].anime;
-      expect(record.synopsis).toBe(anime.synopsis);
-      expect(record.trailerUrl).toBe('https://www.youtube.com/watch?v=test');
-      expect(record.episodeCount).toBe(12);
-      expect(after.map((snapshot) => snapshot.fetchedAt)).toEqual(
-        before.map((snapshot) => snapshot.fetchedAt),
-      );
-      await first.release(lease, false);
-      expect(await second.acquire()).not.toBeNull();
-    });
-
     it('keeps readers on the old complete generation while a transaction is in progress', async () => {
       await publish();
       const before = await second.read();

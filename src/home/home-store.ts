@@ -8,7 +8,7 @@ import {
   latestEpisodeUpdate,
   ProjectionService,
 } from '../projection/projection.service';
-import type { SourceHome, SourceAnimeDetail } from '../source/source.types';
+import type { SourceHome } from '../source/source.types';
 import {
   HOME_FULL_REFRESH_INTERVAL_MS,
   HOME_LEASE_MS,
@@ -257,40 +257,6 @@ export class HomeStore implements OnModuleDestroy {
         if (!released.count) throw new HomeLeaseLostError();
         signal.throwIfAborted();
         return { published, partial: failures > 0 };
-      },
-      Math.max(1, deadline - Date.now()),
-    );
-  }
-
-  enrichDetail(
-    detail: SourceAnimeDetail,
-    lease: HomeLease,
-    signal: AbortSignal,
-    deadline: number,
-  ) {
-    signal.throwIfAborted();
-    return this.transaction(
-      async (tx) => {
-        const now = await this.databaseNow(tx);
-        const owned = await tx.homeRefreshLease.updateMany({
-          where: {
-            key: HOME_LEASE_KEY,
-            token: lease.token,
-            expiresAt: { gt: now },
-          },
-          data: { token: lease.token },
-        });
-        if (!owned.count) throw new HomeLeaseLostError();
-        signal.throwIfAborted();
-        const anime = await this.projection.upsertAnime(detail, tx);
-        await tx.anime.update({
-          where: { id: anime.id },
-          data: {
-            episodeCount: detail.episodeCount ?? undefined,
-            trailerUrl: detail.trailerUrl ?? undefined,
-          },
-        });
-        signal.throwIfAborted();
       },
       Math.max(1, deadline - Date.now()),
     );

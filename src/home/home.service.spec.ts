@@ -126,7 +126,6 @@ function createHarness() {
     acquire: vi.fn(() => Promise.resolve({ token: 'owner', failures: 0 })),
     release: vi.fn(() => Promise.resolve()),
     publish: vi.fn(() => Promise.resolve({ published: 3, partial: false })),
-    enrichDetail: vi.fn(() => Promise.resolve()),
     findStored: vi.fn(() => Promise.resolve(new Map<string, StoredSummary>())),
   };
   const source = {
@@ -369,7 +368,6 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     // cancels it.
     expect(signal.aborted).toBe(false);
     expect(store.publish).toHaveBeenCalledTimes(1);
-    expect(store.enrichDetail).not.toHaveBeenCalled();
     flight.onModuleDestroy();
     expect(signal.aborted).toBe(true);
   });
@@ -423,7 +421,6 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     ).toEqual(['featured-due', 'recent-new', 'recent-renamed']);
     // The flight stored each one; home does not write it a second time.
     expect(projection.upsertDetail).toHaveBeenCalledTimes(3);
-    expect(store.enrichDetail).not.toHaveBeenCalled();
   });
 
   it('schedules the next durable due date, including full home between episode refreshes', async () => {
