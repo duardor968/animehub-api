@@ -188,23 +188,25 @@ export class ProjectionService {
 
   /**
    * The status to store over the current one; undefined keeps it. A summary
-   * lists no episodes, so it calls paused a premiere whose date passed with
-   * nothing uploaded, which its detail knows is still upcoming: without this
-   * each of them would undo the other.
+   * lists no episodes, so it tells upcoming from paused by the start date
+   * alone, and the detail knows better: a premiere whose date passed with
+   * nothing uploaded, or a paused series without a date. Without this each of
+   * them would undo the other.
    */
   private async listedStatus(
     client: Prisma.TransactionClient,
     source: SourceAnimeSummary,
   ) {
     if (source.status === 'UNKNOWN') return undefined;
-    if (source.status !== 'PAUSED' || 'episodes' in source) {
+    const unsure = ['UPCOMING', 'PAUSED'];
+    if (!unsure.includes(source.status) || 'episodes' in source) {
       return source.status;
     }
     const stored = await client.anime.findUnique({
       where: { sourceId: source.id },
       select: { status: true, detailFetchedAt: true },
     });
-    return stored?.detailFetchedAt && stored.status === 'UPCOMING'
+    return stored?.detailFetchedAt && unsure.includes(stored.status)
       ? undefined
       : source.status;
   }

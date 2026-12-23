@@ -316,7 +316,7 @@ describe.skipIf(!testUrl)('GET /anime/changes over PostgreSQL', () => {
     expect(stored.publishedAt).toEqual(published);
   });
 
-  it('keeps an overdue premiere upcoming when a listing calls it paused', async () => {
+  it('keeps what the detail says when a listing confuses upcoming and paused', async () => {
     const slug = 'overdue';
     const premiere = {
       ...detail(slug),
@@ -336,6 +336,12 @@ describe.skipIf(!testUrl)('GET /anime/changes over PostgreSQL', () => {
         }),
       ),
     ).toBe(true);
+    // Nor does one without a start date undo that pause.
+    expect(
+      await moves(slug, () =>
+        projection.upsertAnime({ ...summary(slug), status: 'UPCOMING' }),
+      ),
+    ).toBe(false);
     await projection.upsertDetail(detail('running'));
     expect(
       await moves('running', () =>
