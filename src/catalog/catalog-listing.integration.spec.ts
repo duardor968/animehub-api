@@ -8,7 +8,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
 import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
-import { CatalogQueryDto } from './catalog-query.dto';
+import { catalogOrderValues, CatalogQueryDto } from './catalog-query.dto';
 import { CATALOG_PASS_KEY, CatalogService } from './catalog.service';
 
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -129,12 +129,13 @@ const seeds: Seed[] = [
     status: 'FINISHED' as const,
     category: 'ona',
   })),
-  // Enough of one format for several pages.
+  // Enough of one format, and of one genre, for several pages.
   ...Array.from({ length: 23 }, (_, index) => ({
     id: String(200 + index),
     title: `Filler ${index}`,
     status: 'FINISHED' as const,
     category: 'ova',
+    genres: index % 3 === 0 ? ['mecha', 'comedia'] : ['mecha'],
   })),
 ];
 const main = { category: ['tv-anime', 'pelicula'] };
@@ -195,7 +196,7 @@ describe.skipIf(!testUrl)(
           ).id,
         );
       const genres = new Map<string, string>();
-      for (const slug of ['accion', 'comedia', 'drama'])
+      for (const slug of ['accion', 'comedia', 'drama', 'mecha'])
         genres.set(
           slug,
           (
@@ -328,6 +329,48 @@ describe.skipIf(!testUrl)(
       [['accion', 'unknown'], []],
     ])('keeps the anime having every genre in %o', async (genre, expected) => {
       expect(await ids({ genre })).toEqual(expected);
+    });
+
+    it.each(catalogOrderValues)(
+      'keeps the %s order under a genre filter',
+      async (order) => {
+        const comedy = new Set(['9', '100', '11', '13']);
+        const unfiltered = await ids({ ...main, order });
+        expect(await ids({ ...main, order, genre: ['comedia'] })).toEqual(
+          unfiltered.filter((id) => comedy.has(id)),
+        );
+      },
+    );
+
+    it('pages a genre filter with exact totals', async () => {
+      const page = (page: number, genre: string[]) =>
+        catalog.getCatalog({ page, genre });
+      const [first, second, past] = await Promise.all(
+        [1, 2, 3].map((number) => page(number, ['mecha'])),
+      );
+      expect(first.data.map((anime) => anime.id)).toEqual(
+        Array.from({ length: 20 }, (_, index) => String(222 - index)),
+      );
+      expect(second.data.map((anime) => anime.id)).toEqual([
+        '202',
+        '201',
+        '200',
+      ]);
+      expect(past.data).toEqual([]);
+      for (const result of [first, second, past])
+        expect(result.meta).toMatchObject({ totalRecords: 23, totalPages: 2 });
+      const both = await page(1, ['mecha', 'comedia']);
+      expect(both.data.map((anime) => anime.id)).toEqual([
+        '221',
+        '218',
+        '215',
+        '212',
+        '209',
+        '206',
+        '203',
+        '200',
+      ]);
+      expect(both.meta).toMatchObject({ totalRecords: 8, totalPages: 1 });
     });
 
     it('filters by any of the formats and combines every filter', async () => {

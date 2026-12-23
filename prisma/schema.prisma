@@ -103,6 +103,8 @@ model AnimeGenre {
   genre   Genre  @relation(fields: [genreId], references: [id], onDelete: Cascade)
 
   @@id([animeId, genreId])
+  // The catalog's genre filter starts from the genres asked for.
+  @@index([genreId, animeId])
 }
 
 model Anime {
@@ -170,7 +172,6 @@ model Episode {
   updatedAt     DateTime          @updatedAt
 
   @@unique([animeId, number])
-  @@index([animeId, number])
 }
 
 model AnimeRelation {
