@@ -200,9 +200,8 @@ export class HomeService implements OnModuleDestroy {
         false,
       );
       // Core data is already visible. Optional display metadata never delays
-      // cache publication and shares the same abort budget + fenced lease.
-      if (mode === 'full')
-        await this.enrich(home, lease, controller.signal, deadline);
+      // cache publication and shares the same abort budget.
+      if (mode === 'full') await this.enrich(home, controller.signal);
       if (!controller.signal.aborted)
         await this.store.release(
           lease,
@@ -240,12 +239,7 @@ export class HomeService implements OnModuleDestroy {
     }
   }
 
-  private async enrich(
-    home: SourceHome,
-    lease: HomeLease,
-    signal: AbortSignal,
-    deadline: number,
-  ) {
+  private async enrich(home: SourceHome, signal: AbortSignal) {
     const featured = home.featured.slice(0, 2);
     let stored;
     try {
@@ -282,13 +276,11 @@ export class HomeService implements OnModuleDestroy {
       Array.from({ length: Math.min(2, candidates.length) }, async () => {
         while (index < candidates.length && !signal.aborted) {
           const anime = candidates[index++];
-          try {
-            const detail = await this.detailFlight.get(anime.slug, signal);
-            signal.throwIfAborted();
-            await this.store.enrichDetail(detail, lease, signal, deadline);
-          } catch {
-            /* Display metadata is best effort within this job's budget. */
-          }
+          // The flight stores the detail. Display metadata is best effort
+          // within this job's budget.
+          await this.detailFlight
+            .get(anime.slug, signal)
+            .catch(() => undefined);
         }
       }),
     );

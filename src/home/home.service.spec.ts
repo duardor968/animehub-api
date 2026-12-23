@@ -375,7 +375,7 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
   });
 
   it('fetches only the details not stored or out of date', async () => {
-    const { service, source, store, detail } = createHarness();
+    const { service, source, store, detail, projection } = createHarness();
     detail.mockImplementation(() => Promise.resolve(sourceAnime as never));
     const anime = (id: string, title = id) => ({
       ...sourceAnime,
@@ -421,7 +421,9 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     expect(
       (detail.mock.calls as unknown as [string][]).map(([slug]) => slug).sort(),
     ).toEqual(['featured-due', 'recent-new', 'recent-renamed']);
-    expect(store.enrichDetail).toHaveBeenCalledTimes(3);
+    // The flight stored each one; home does not write it a second time.
+    expect(projection.upsertDetail).toHaveBeenCalledTimes(3);
+    expect(store.enrichDetail).not.toHaveBeenCalled();
   });
 
   it('schedules the next durable due date, including full home between episode refreshes', async () => {
