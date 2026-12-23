@@ -226,7 +226,8 @@ describe.skipIf(!testUrl)(
         [f.device.id, f.other.id].sort(),
       );
     });
-    it('revoke racing acknowledgements always revokes and leaves each accepted or cancelled, never a revoked pending', async () => {
+    it('revoke racing acknowledgements on another replica always revokes and leaves each accepted or cancelled, never a revoked pending', async () => {
+      const replica = new RemoteService(db, new RemoteEvents());
       const race = async (fromBrowser: boolean) => {
         const f = await setup();
         const rows = [];
@@ -234,8 +235,8 @@ describe.skipIf(!testUrl)(
           rows.push(await api.create(f.dto, randomUUID(), f.sa));
         const [revoked, ...accepted] = await Promise.allSettled([
           fromBrowser
-            ? api.revoke(f.device.id, f.sa)
-            : api.revokeBrowser(f.session.id, f.da),
+            ? replica.revoke(f.device.id, f.sa)
+            : replica.revokeBrowser(f.session.id, f.da),
           ...rows.map((row) => api.ack(row.id, { status: 'accepted' }, f.da)),
         ]);
         expect(revoked).toMatchObject({ status: 'fulfilled' });
@@ -252,6 +253,18 @@ describe.skipIf(!testUrl)(
       for (let round = 0; round < REVOKE_ROUNDS; round++)
         await Promise.all([race(true), race(false), race(true), race(false)]);
     }, 60_000);
+    it('writes of one replica never collide', async () => {
+      const f = await setup();
+      const rows = [];
+      for (let n = 0; n < 20; n++)
+        rows.push(await api.create(f.dto, randomUUID(), f.sa));
+      const transaction = vi.spyOn(db, '$transaction');
+      await Promise.all(
+        rows.map((row) => api.ack(row.id, { status: 'accepted' }, f.da)),
+      );
+      expect(transaction).toHaveBeenCalledTimes(rows.length);
+      transaction.mockRestore();
+    });
     it('finishes and answers a revocation whose retry waits when the API shuts down', async () => {
       const f = await setup();
       const url = new URL(testUrl!);

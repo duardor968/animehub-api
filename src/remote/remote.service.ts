@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import pLimit from 'p-limit';
 import {
   EMPTY,
   catchError,
@@ -75,6 +76,12 @@ function publicRequest(row: RemoteRequest) {
 }
 @Injectable()
 export class RemoteService {
+  /**
+   * One write at a time. On tables this small PostgreSQL refuses concurrent
+   * serializable transactions even when they touch different devices; only
+   * another replica's can still collide.
+   */
+  private readonly writes = pLimit(1);
   constructor(
     private readonly db: PrismaService,
     private readonly events: RemoteEvents,
@@ -107,11 +114,15 @@ export class RemoteService {
       ? { requests: rows.map(present) }
       : present(value);
   }
+  /** Runs `work` in a serializable transaction, after the ones asked before. */
+  private write<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.writes(() => this.tryWrite(work));
+  }
   /**
-   * Runs `work` in a serializable transaction, again after each conflict. The
-   * waits are random and grow so that the writers that collided spread out.
+   * Tries `work` again after each conflict. The waits are random and grow so
+   * that the writers that collided spread out.
    */
-  private async write<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
+  private async tryWrite<T>(work: (tx: Tx) => Promise<T>): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
         return await this.db.$transaction(work, {
