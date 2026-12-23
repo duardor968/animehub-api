@@ -148,14 +148,9 @@ describe.skipIf(!testUrl)(
             first.find((before) => before.row === row)?.xmin !== xmin,
         )
         .map(({ row }) => row);
-      // The renamed anime is written with its relinked genre and, by
-      // upsertAnime, the format and genre it lists; nothing else.
-      expect(changed).toEqual([
-        'anime:2',
-        'category:tv-anime',
-        expect.stringMatching(/^genre-link:/),
-        'genre:accion',
-      ]);
+      // The renamed anime is written with, by upsertAnime, the format and
+      // genre it lists; nothing else, the link to the genre it keeps included.
+      expect(changed).toEqual(['anime:2', 'category:tv-anime', 'genre:accion']);
       expect(after).toHaveLength(first.length - 1);
       expect(
         (await prisma.anime.findUniqueOrThrow({ where: { sourceId: '2' } }))

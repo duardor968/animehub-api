@@ -140,6 +140,10 @@ model Anime {
   // Last time the detail content (title, synopsis, episode list, relations)
   // was seen to change; the sitemap's lastmod. Not bumped by plain re-sightings.
   contentUpdatedAt         DateTime           @default(now())
+  // Last change of what clients store or show of it, its episodes, genres and
+  // relations included; not score or votes. Set by triggers only (migration
+  // 20261223230000_anime_changed_at): a value written here is replaced.
+  changedAt                DateTime           @default(now())
   genres                   AnimeGenre[]
   episodes                 Episode[]
   outgoingRelations        AnimeRelation[]    @relation("RelationSource")
@@ -151,6 +155,7 @@ model Anime {
 
   @@index([status, nextRefreshAt])
   @@index([availability, title])
+  @@index([changedAt])
 }
 
 model Episode {
