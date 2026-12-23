@@ -45,6 +45,11 @@ export class JobQueue implements OnModuleDestroy {
       connectionString,
       application_name: 'animehub-api',
       ...(schema ? { schema } : {}),
+      // Fetches and maintenance only: the handlers use Prisma's pool.
+      max: 3,
+      // One more connection, outside the pool, so that queues created with
+      // notify start a job as soon as it is sent; polling stays the backstop.
+      useListenNotify: true,
     });
     boss.on('error', (error) => this.logger.error(error.message));
     await boss.start();

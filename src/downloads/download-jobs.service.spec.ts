@@ -535,7 +535,15 @@ describe('DownloadJobsService recovery of a dead worker', () => {
       const h = interrupted();
       const boss = await startWorker(h, states);
 
-      expect(boss.work).toHaveBeenCalledOnce();
+      expect(boss.work).toHaveBeenCalledExactlyOnceWith(
+        'animehub-download-job',
+        {
+          localConcurrency: 2,
+          groupConcurrency: 2,
+          pollingIntervalSeconds: 10,
+        },
+        expect.any(Function),
+      );
       expect(boss.findJobs).toHaveBeenCalledWith('animehub-download-job', {
         data: { jobId: h.job.id },
       });

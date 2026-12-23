@@ -297,9 +297,9 @@ describe.skipIf(!testUrl)('HTTP status when a database limit trips', () => {
       const url = new URL(testUrl!);
       url.searchParams.set('schema', schema);
       const prisma = track(serviceFor(url.toString()));
-      // pg's default pool holds 10 connections; keep them all busy (Prisma
-      // queries only start once awaited or chained).
-      const busy = Array.from({ length: 10 }, () =>
+      // Keep every connection of the pool busy (Prisma queries only start
+      // once awaited or chained).
+      const busy = Array.from({ length: DATABASE_LIMITS.max }, () =>
         prisma.$queryRaw`SELECT pg_sleep(8)::text`.then(() => undefined),
       );
       await new Promise((resolve) => setTimeout(resolve, 500));

@@ -135,7 +135,9 @@ export class DownloadJobsService implements OnModuleInit {
     if (!this.boss) return;
     await this.boss.work<{ jobId: string }>(
       QUEUE_NAME,
-      { localConcurrency: 2, groupConcurrency: 2, pollingIntervalSeconds: 1 },
+      // notify wakes the worker when a job is sent; the poll (every 30 s,
+      // pg-boss's default, or 10 s without LISTEN) is only the backstop.
+      { localConcurrency: 2, groupConcurrency: 2, pollingIntervalSeconds: 10 },
       async (jobs) => {
         for (const job of jobs) await this.process(job.data.jobId);
       },

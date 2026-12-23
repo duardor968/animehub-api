@@ -20,9 +20,14 @@ export function databaseSchema(connectionString: string) {
  * - query_timeout: the client gives up when the server cannot even cancel.
  *   Longer than statement_timeout so the server's clean cancellation wins
  *   whenever the server is alive. Stays under the 15 s the Web waits.
+ * - max: open connections. The process holds three pools (this one,
+ *   HomeStore's 2 and pg-boss's 3 plus its listener) on a PostgreSQL other
+ *   projects share (max_connections 100); 8 covers the 8 episodes a download
+ *   job resolves at once besides the requests.
  * Home has its own, stricter pool (see HomeStore).
  */
 export const DATABASE_LIMITS = {
+  max: 8,
   connectionTimeoutMillis: 5_000,
   statement_timeout: 10_000,
   query_timeout: 12_000,
