@@ -11,6 +11,7 @@ import {
   MEDIA_POLLING_INTERVAL_SECONDS,
   MediaService,
   ReadyMediaCache,
+  RETRY_FAILED_AFTER_MS,
   RETRY_MISSING_AFTER_MS,
   toWebp,
 } from './media.service';
@@ -393,7 +394,7 @@ describe('MediaService.convert', () => {
     const send = vi.spyOn(S3Client.prototype, 'send');
     const fetchMock = vi
       .spyOn(global, 'fetch')
-      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
       .mockResolvedValueOnce(new Response(null, { status: 503 }));
 
     await expect(
@@ -417,6 +418,62 @@ describe('MediaService.convert', () => {
       update: { status: MediaAssetStatus.FAILED },
     });
   });
+
+  it.each([403, 429])(
+    'keeps the source image of a %i refusal and retries it at the daily check, not by the queue',
+    async (status) => {
+      const h = harness();
+      await h.service.onModuleInit();
+      const fetchMock = vi
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(new Response(null, { status }));
+
+      // Not thrown: pg-boss would retry a refusal within minutes.
+      await expect(
+        h.service.convert(`${CDN}/backdrops/42.jpg`),
+      ).resolves.toBeUndefined();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(lastUpsert(h)).toMatchObject({
+        create: { status: MediaAssetStatus.FAILED },
+        update: { status: MediaAssetStatus.FAILED },
+      });
+
+      // The response keeps the source URL instead of hiding the image.
+      const failed = (daysAgo: number) => [
+        {
+          sourceUrl: `${CDN}/backdrops/42.jpg`,
+          status: MediaAssetStatus.FAILED,
+          version: null,
+          widths: [],
+          checkedAt: new Date(Date.now() - daysAgo * 24 * 60 * 60_000),
+        },
+      ];
+      h.prisma.mediaAsset.findMany.mockResolvedValue(failed(0.5));
+      const body = await h.service.localize(response());
+      expect(body.data[0].anime.backdropUrl).toBe(`${CDN}/backdrops/42.jpg`);
+      await vi.waitFor(() => expect(h.boss.insert).toHaveBeenCalledOnce());
+      expect(
+        (
+          h.boss.insert.mock.calls[0] as [string, { singletonKey: string }[]]
+        )[1].map((job) => job.singletonKey),
+      ).not.toContain(`${CDN}/backdrops/42.jpg`);
+
+      // A day later it is asked again, long before the 60-day missing TTL.
+      h.boss.insert.mockClear();
+      h.prisma.mediaAsset.findMany.mockResolvedValue(
+        failed(RETRY_FAILED_AFTER_MS / (24 * 60 * 60_000) + 0.01),
+      );
+      await h.service.localize(response());
+      await vi.waitFor(() => expect(h.boss.insert).toHaveBeenCalledOnce());
+      expect(
+        (
+          h.boss.insert.mock.calls[0] as [string, { singletonKey: string }[]]
+        )[1].map((job) => job.singletonKey),
+      ).toContain(`${CDN}/backdrops/42.jpg`);
+      expect(RETRY_FAILED_AFTER_MS).toBeLessThan(RETRY_MISSING_AFTER_MS);
+    },
+  );
 
   it('keeps serving a ready copy the source no longer has', async () => {
     const h = harness();

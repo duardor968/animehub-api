@@ -28,10 +28,15 @@ const WEBP_QUALITY = 75;
 const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_PIXELS = 4096 * 4096;
 const FETCH_TIMEOUT_MS = 15_000;
-const RETRY_FAILED_AFTER_MS = 24 * 60 * 60_000;
-// Source 403/404/410 assets (e.g. missing backdrops) rarely appear later; retry
+export const RETRY_FAILED_AFTER_MS = 24 * 60 * 60_000;
+// Source 404/410 assets (e.g. missing backdrops) rarely appear later; retry
 // every 60 days instead of daily to stop churning thousands of missing rows.
 export const RETRY_MISSING_AFTER_MS = 60 * 24 * 60 * 60_000;
+// What says the image does not exist. A 403 does not: a CDN or firewall block
+// is temporary, so it keeps the source URL and is retried with the failures.
+const MISSING_STATUSES = [404, 410];
+// The source refusing us: retried at the next daily check, not by the queue.
+const REFUSED_STATUSES = [403, 429];
 // As long as the source itself lets its images be cached.
 const REVALIDATE_AFTER_MS = 365 * 24 * 60 * 60_000;
 // Sized above the ~70k READY MediaAsset rows in production (~12-15 MB RAM).
@@ -51,6 +56,8 @@ const SETTINGS = [
 /** A failure that retrying cannot fix: no such image, or not a usable one. */
 class UnusableSourceError extends Error {}
 class MissingSourceError extends UnusableSourceError {}
+/** The source refused us: no queue retries, the daily check asks again. */
+class RefusedSourceError extends Error {}
 
 function isSourceImage(value: unknown): value is string {
   return typeof value === 'string' && SOURCE_IMAGE.test(value);
@@ -318,9 +325,11 @@ export class MediaService implements OnModuleInit {
       if (!response.ok) {
         await response.body?.cancel();
         const message = `Source answered ${response.status}`;
-        throw [403, 404, 410].includes(response.status)
-          ? new MissingSourceError(message)
-          : new Error(message);
+        if (MISSING_STATUSES.includes(response.status))
+          throw new MissingSourceError(message);
+        if (REFUSED_STATUSES.includes(response.status))
+          throw new RefusedSourceError(message);
+        throw new Error(message);
       }
       const input = await readBody(response, MAX_SOURCE_BYTES);
       const version = createHash('sha256')
@@ -404,7 +413,11 @@ export class MediaService implements OnModuleInit {
       }
       this.logger.warn(`Image ${sourceUrl} not converted: ${String(error)}`);
       // Anything else is transient: pg-boss retries it with backoff.
-      if (!(error instanceof UnusableSourceError)) throw error;
+      if (
+        !(error instanceof UnusableSourceError) &&
+        !(error instanceof RefusedSourceError)
+      )
+        throw error;
     }
   }
 
