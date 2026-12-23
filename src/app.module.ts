@@ -7,6 +7,7 @@ import { DesktopModule } from './desktop/desktop.module';
 import { DownloadsModule } from './downloads/downloads.module';
 import { HealthModule } from './health/health.module';
 import { HomeModule } from './home/home.module';
+import { MaintenanceModule } from './maintenance/maintenance.module';
 import { MediaModule } from './media/media.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { ProjectionModule } from './projection/projection.module';
@@ -32,6 +33,7 @@ import { SitemapModule } from './sitemap/sitemap.module';
     DownloadsModule,
     SitemapModule,
     MediaModule,
+    MaintenanceModule,
   ],
 })
 export class AppModule {}
