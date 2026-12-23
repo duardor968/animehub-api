@@ -19,6 +19,7 @@ import { ScheduleService } from '../schedule/schedule.service';
 import {
   AnimeDetailCooldownError,
   AnimeDetailFlight,
+  DETAIL_CONCURRENCY,
   DETAIL_COOLDOWN_MAX_MS,
   DETAIL_COOLDOWN_MS,
   DETAIL_REUSE_MS,
@@ -116,6 +117,7 @@ describe('AnimeDetailFlight shared single-flight', () => {
     const prisma = {
       anime: {
         findUnique: vi.fn(() => Promise.resolve(stored ? animeRow : null)),
+        findFirst: vi.fn(() => Promise.resolve(null)),
         findMany: vi
           .fn()
           .mockResolvedValueOnce([{ slug: 'one-piece' }])
@@ -325,6 +327,33 @@ describe('AnimeDetailFlight shared single-flight', () => {
     expect(source.getAnime).not.toHaveBeenCalled();
   });
 
+  it('shares one flight and one failure whatever the case, and asks with the spelling given', async () => {
+    const source = {
+      getAnime: vi.fn((slug: string) =>
+        slug === 'Castlevania'
+          ? Promise.resolve(sampleDetail(slug))
+          : Promise.reject(new AnimeAv1NotFoundError(slug)),
+      ),
+    };
+    const { flight, projection } = createFlight(source);
+
+    // The source is case-sensitive: /media/castlevania is a 404 there.
+    await expect(flight.get(' Castlevania ')).resolves.toMatchObject({
+      slug: 'Castlevania',
+    });
+    await flight.get('castlevania');
+    expect(source.getAnime.mock.calls.map(([slug]) => slug)).toEqual([
+      'Castlevania',
+    ]);
+
+    // A failure names the stored anime, for its mark and for the scheduler's
+    // query, and counts for any case.
+    await expect(flight.get('Gone')).rejects.toThrow();
+    expect(projection.markNotFound).toHaveBeenCalledWith('Gone');
+    expect(flight.coolingDown()).toEqual(['Gone']);
+    expect(flight.isCoolingDown('gone')).toBe(true);
+  });
+
   it('normalizes the single-flight key so One-Piece and one-piece share one upstream call', async () => {
     let resolveSource!: (detail: SourceAnimeDetail) => void;
     const source = {
@@ -337,8 +366,8 @@ describe('AnimeDetailFlight shared single-flight', () => {
     };
     const { flight } = createFlight(source);
 
-    const p1 = flight.get('One-Piece');
-    const p2 = flight.get(' one-piece ');
+    const p1 = flight.get(' one-piece ');
+    const p2 = flight.get('One-Piece');
 
     expect(source.getAnime).toHaveBeenCalledTimes(1);
     // Always under the flight's own signal, whichever caller came first.
@@ -691,5 +720,155 @@ describe('AnimeDetailFlight failure memory and cooldown', () => {
     expect(premiereRefreshDue({ ...due, nextEpisodeAt: null }, now)).toBe(
       false,
     );
+  });
+});
+
+describe('AnimeDetailFlight concurrency', () => {
+  /** A source whose details answer only when told to. */
+  function heldSource() {
+    const held = new Map<
+      string,
+      { answer: () => void; fail: (error: Error) => void }
+    >();
+    const source = {
+      getAnime: vi.fn(
+        (slug: string, signal?: AbortSignal) =>
+          new Promise<SourceAnimeDetail>((resolve, reject) => {
+            held.set(slug, {
+              answer: () => resolve(sampleDetail(slug)),
+              fail: reject,
+            });
+            signal?.addEventListener('abort', () =>
+              reject(new Error('upstream aborted')),
+            );
+          }),
+      ),
+    };
+    const asked = () => source.getAnime.mock.calls.map(([slug]) => slug);
+    return { source, held, asked };
+  }
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+  /** A flight with every slot taken by fetches without an answer. */
+  function full() {
+    const upstream = heldSource();
+    const created = createFlight(upstream.source);
+    const busy = Array.from({ length: DETAIL_CONCURRENCY }, (_, index) =>
+      created.flight.get(`busy-${index}`),
+    );
+    for (const work of busy) void work.catch(() => undefined);
+    expect(upstream.asked()).toHaveLength(DETAIL_CONCURRENCY);
+    return { ...upstream, ...created, busy };
+  }
+
+  it('fetches at most 8 details at once and the rest in order', async () => {
+    const { flight, held, asked, busy } = full();
+    expect(DETAIL_CONCURRENCY).toBe(8);
+    const first = flight.get('first');
+    const second = flight.get('second');
+    await settle();
+    expect(asked()).toHaveLength(8);
+
+    held.get('busy-3')!.answer();
+    await busy[3];
+    await settle();
+    expect(asked().slice(8)).toEqual(['first']);
+    held.get('first')!.answer();
+    await expect(first).resolves.toMatchObject({ slug: 'first' });
+    await settle();
+    held.get('second')!.answer();
+    await expect(second).resolves.toMatchObject({ slug: 'second' });
+  });
+
+  it('frees the slot of a detail that fails, is a 404 or cannot be stored', async () => {
+    const { flight, held, asked, projection, busy } = full();
+    const next = ['a', 'b', 'c'].map((slug) => flight.get(slug));
+    for (const work of next) void work.catch(() => undefined);
+
+    held.get('busy-0')!.fail(new AnimeAv1UnavailableError('Source status 429'));
+    held.get('busy-1')!.fail(new AnimeAv1NotFoundError('/media/busy-1'));
+    projection.upsertDetail.mockRejectedValueOnce(new Error('database gone'));
+    held.get('busy-2')!.answer();
+    await Promise.allSettled(busy.slice(0, 3));
+    await settle();
+
+    expect(asked().slice(8).sort()).toEqual(['a', 'b', 'c']);
+    expect(flight.coolingDown().sort()).toEqual(['busy-0', 'busy-1', 'busy-2']);
+  });
+
+  it('drops a queued detail once nobody waits for it, without a request or a failure', async () => {
+    const { flight, held, asked, busy } = full();
+    const one = new AbortController();
+    const two = new AbortController();
+    const left = flight.get('left', one.signal);
+    const leftToo = flight.get('Left', two.signal);
+    const kept = flight.get('kept', one.signal);
+    const keptStill = flight.get('kept');
+
+    one.abort(new Error('caller 1 gone'));
+    await expect(left).rejects.toThrow('caller 1 gone');
+    await expect(kept).rejects.toThrow('caller 1 gone');
+    two.abort(new Error('caller 2 gone'));
+    await expect(leftToo).rejects.toThrow('caller 2 gone');
+
+    for (const { answer } of held.values()) answer();
+    await Promise.all(busy);
+    await settle();
+    expect(asked().slice(8)).toEqual(['kept']);
+    held.get('kept')!.answer();
+    await expect(keptStill).resolves.toMatchObject({ slug: 'kept' });
+
+    // Asked again, it is fetched at once: nothing was held against it.
+    expect(flight.isCoolingDown('left')).toBe(false);
+    const again = flight.get('left');
+    held.get('left')!.answer();
+    await expect(again).resolves.toMatchObject({ slug: 'left' });
+  });
+
+  it('completes a started fetch after its caller left the queue it came from', async () => {
+    const { flight, held, projection, busy } = full();
+    const caller = new AbortController();
+    const waiting = flight.get('started', caller.signal);
+    held.get('busy-0')!.answer();
+    await busy[0];
+    await settle();
+    caller.abort(new Error('gone'));
+    await expect(waiting).rejects.toThrow('gone');
+
+    held.get('started')!.answer();
+    await vi.waitFor(() =>
+      expect(projection.upsertDetail).toHaveBeenCalledWith(
+        sampleDetail('started'),
+      ),
+    );
+  });
+
+  it('serves a queued detail to a caller that needs it newer than now', async () => {
+    const { flight, held, asked, busy } = full();
+    const early = flight.get('show');
+    const late = flight.get('show', undefined, new Date());
+    held.get('busy-0')!.answer();
+    await busy[0];
+    await settle();
+    held.get('show')!.answer();
+    await Promise.all([early, late]);
+    expect(asked().slice(8)).toEqual(['show']);
+  });
+
+  it('ends queued and started details at shutdown without asking for more', async () => {
+    const { flight, asked, busy } = full();
+    const queued = [flight.get('q-1'), flight.get('q-2')];
+    flight.onModuleDestroy();
+
+    for (const work of queued) {
+      await expect(work).rejects.toThrow('shutting down');
+    }
+    for (const work of busy) {
+      await expect(work).rejects.toThrow('upstream aborted');
+    }
+    await settle();
+    expect(asked()).toHaveLength(8);
+    expect(flight.coolingDown()).toEqual([]);
+    await expect(flight.get('q-1')).rejects.toThrow('shutting down');
   });
 });

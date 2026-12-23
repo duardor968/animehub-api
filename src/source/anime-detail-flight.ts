@@ -18,6 +18,12 @@ export const DETAIL_COOLDOWN_MAX_MS = 6 * 60 * 60_000;
 export const DETAIL_REUSE_MS = 60_000;
 /** Wait between two fetches of a premiere whose source date stays past. */
 export const DUE_PREMIERE_COOLDOWN_MS = 60 * 60_000;
+/**
+ * Detail fetches at once, half of AnimeAv1Service's 16 slots: however many
+ * details a slow source holds up, home, schedule, catalog and download links
+ * still get through.
+ */
+export const DETAIL_CONCURRENCY = 8;
 /** Bounds the memory of failures and of recent results (oldest go first). */
 const MAX_FAILURES = 10_000;
 const MAX_RECENT = 500;
@@ -61,12 +67,20 @@ export interface StoredDetail {
 }
 
 interface Flight {
+  /** The anime as the caller that opened the flight spelled it. */
+  slug: string;
   promise: Promise<StoredDetail>;
+  resolve: (stored: StoredDetail) => void;
+  reject: (error: unknown) => void;
   controller: AbortController;
-  startedAt: number;
+  /** null while it waits for a slot: nothing was asked upstream yet. */
+  startedAt: number | null;
+  /** Callers still waiting for it. */
+  waiters: number;
 }
 
 interface Failure {
+  slug: string;
   count: number;
   retryAt: number;
   notFound: boolean;
@@ -80,10 +94,14 @@ interface Failure {
  *
  * Invariant, per slug and whoever asks:
  * - at most one upstream fetch in flight; concurrent callers share it;
- * - a fetch always runs to completion under this owner's policy (AnimeAv1Service
- *   with a signal: 2 attempts of at most 6 s each, whichever caller came first)
- *   and its result is stored here, so a caller that stops waiting (its own
- *   budget or abort) never throws the work away for the next one to repeat;
+ * - at most DETAIL_CONCURRENCY fetches across all slugs; the rest queue in
+ *   order, and one whose callers all stop waiting before its fetch starts is
+ *   dropped: no request, no failure recorded;
+ * - a started fetch always runs to completion under this owner's policy
+ *   (AnimeAv1Service with a signal: 2 attempts of at most 6 s each, whichever
+ *   caller came first) and its result is stored here, so a caller that stops
+ *   waiting (its own budget or abort) never throws the work away for the next
+ *   one to repeat;
  * - after a failure (a 404, a source error or a failed store), no new fetch
  *   before DETAIL_COOLDOWN_MS, doubling on each failure in a row up to
  *   DETAIL_COOLDOWN_MAX_MS; callers get an immediate rejection meanwhile;
@@ -91,12 +109,20 @@ interface Failure {
  *   row make it unavailable), never once per waiting caller;
  * - after a success, no new fetch before the stored anime's own freshness
  *   rule asks for one (DETAIL_REUSE_MS covers callers that read it earlier).
- * Only shutdown aborts a fetch.
+ * Only shutdown aborts a started fetch.
+ *
+ * Slugs share a flight, a result and a failure whatever their case, but the
+ * source is case-sensitive ("Castlevania" exists, "castlevania" is a 404):
+ * callers pass a slug as the source or the stored anime spells it, and
+ * AnimeService resolves the ones people type.
  */
 @Injectable()
 export class AnimeDetailFlight implements OnModuleDestroy {
   private readonly logger = new Logger(AnimeDetailFlight.name);
   private readonly inFlight = new Map<string, Flight>();
+  /** The flights waiting for a slot, oldest first. */
+  private readonly queue = new Set<Flight>();
+  private active = 0;
   private readonly failures = new Map<string, Failure>();
   private readonly recent = new Map<
     string,
@@ -112,6 +138,7 @@ export class AnimeDetailFlight implements OnModuleDestroy {
 
   onModuleDestroy() {
     this.stopped = true;
+    for (const flight of [...this.queue]) this.drop(flight, shutdownError());
     for (const flight of this.inFlight.values()) flight.controller.abort();
   }
 
@@ -119,7 +146,8 @@ export class AnimeDetailFlight implements OnModuleDestroy {
    * The source detail of `slug`, already stored. `freshAfter` asks for one
    * fetched after that moment (a newly published episode): an earlier result
    * is not reused, and an earlier flight is awaited before a new one starts.
-   * `signal` only stops this caller's wait.
+   * `signal` only stops this caller's wait (see the class about a fetch that
+   * has not started).
    */
   get(
     slug: string,
@@ -139,7 +167,7 @@ export class AnimeDetailFlight implements OnModuleDestroy {
   ): Promise<StoredDetail> {
     if (signal?.aborted) return Promise.reject(abortError(signal));
     if (this.stopped) {
-      return Promise.reject(new Error('AnimeDetailFlight is shutting down'));
+      return Promise.reject(shutdownError());
     }
     const key = detailKey(slug);
     const now = Date.now();
@@ -148,8 +176,11 @@ export class AnimeDetailFlight implements OnModuleDestroy {
     if (failure && now < failure.retryAt) {
       return Promise.reject(
         failure.notFound
-          ? new AnimeAv1NotFoundError(`/media/${key}`)
-          : new AnimeDetailCooldownError(key, new Date(failure.retryAt)),
+          ? new AnimeAv1NotFoundError(`/media/${failure.slug}`)
+          : new AnimeDetailCooldownError(
+              failure.slug,
+              new Date(failure.retryAt),
+            ),
       );
     }
     const after = Math.min(freshAfter?.getTime() ?? -Infinity, now);
@@ -161,17 +192,25 @@ export class AnimeDetailFlight implements OnModuleDestroy {
     ) {
       return Promise.resolve(recent.stored);
     }
-    const flight = this.inFlight.get(key);
-    if (flight && flight.startedAt < after) {
+    const current = this.inFlight.get(key);
+    // One still queued will be fetched after any moment asked for.
+    if (current && current.startedAt !== null && current.startedAt < after) {
       return this.wait(
-        flight.promise.then(
+        current.promise.then(
           () => undefined,
           () => undefined,
         ),
         signal,
       ).then(() => this.getStored(slug, signal, freshAfter));
     }
-    return this.wait((flight ?? this.start(key)).promise, signal);
+    const flight = current ?? this.open(slug.trim());
+    flight.waiters++;
+    return this.wait(flight.promise, signal, () => {
+      flight.waiters--;
+      if (flight.waiters === 0 && flight.startedAt === null) {
+        this.drop(flight, abortError(signal));
+      }
+    });
   }
 
   /** Whether `slug` is waiting out a failure (callers skip it quietly). */
@@ -183,37 +222,70 @@ export class AnimeDetailFlight implements OnModuleDestroy {
   /** The slugs waiting out a failure now. */
   coolingDown(): string[] {
     const now = Date.now();
-    return [...this.failures]
-      .filter(([, failure]) => now < failure.retryAt)
-      .map(([key]) => key);
+    return [...this.failures.values()]
+      .filter((failure) => now < failure.retryAt)
+      .map((failure) => failure.slug);
   }
 
-  private start(key: string): Flight {
-    const controller = new AbortController();
-    const startedAt = Date.now();
-    const promise = this.fetchAndStore(
-      key,
-      controller.signal,
-      startedAt,
-    ).finally(() => {
-      if (this.inFlight.get(key)?.controller === controller) {
-        this.inFlight.delete(key);
-      }
+  private open(slug: string): Flight {
+    let resolve!: Flight['resolve'];
+    let reject!: Flight['reject'];
+    const promise = new Promise<StoredDetail>((onStored, onError) => {
+      resolve = onStored;
+      reject = onError;
     });
     // Callers may all stop waiting before it settles.
     void promise.catch(() => undefined);
-    const flight = { promise, controller, startedAt };
-    this.inFlight.set(key, flight);
+    const flight: Flight = {
+      slug,
+      promise,
+      resolve,
+      reject,
+      controller: new AbortController(),
+      startedAt: null,
+      waiters: 0,
+    };
+    this.inFlight.set(detailKey(slug), flight);
+    if (this.active < DETAIL_CONCURRENCY) this.start(flight);
+    else this.queue.add(flight);
     return flight;
   }
 
+  private start(flight: Flight) {
+    this.active++;
+    flight.startedAt = Date.now();
+    void this.fetchAndStore(
+      flight.slug,
+      flight.controller.signal,
+      flight.startedAt,
+    )
+      .finally(() => {
+        this.inFlight.delete(detailKey(flight.slug));
+        this.active--;
+        const [next] = this.queue;
+        if (next) {
+          this.queue.delete(next);
+          this.start(next);
+        }
+      })
+      .then(flight.resolve, flight.reject);
+  }
+
+  /** Forgets a flight that never started; it says nothing about the anime. */
+  private drop(flight: Flight, reason: Error) {
+    this.queue.delete(flight);
+    this.inFlight.delete(detailKey(flight.slug));
+    flight.reject(reason);
+  }
+
   private async fetchAndStore(
-    key: string,
+    slug: string,
     signal: AbortSignal,
     startedAt: number,
   ): Promise<StoredDetail> {
+    const key = detailKey(slug);
     try {
-      const detail = await this.source.getAnime(key, signal);
+      const detail = await this.source.getAnime(slug, signal);
       signal.throwIfAborted();
       const stored = {
         detail,
@@ -227,18 +299,19 @@ export class AnimeDetailFlight implements OnModuleDestroy {
       if (signal.aborted) throw error;
       const notFound = error instanceof AnimeAv1NotFoundError;
       if (notFound) {
-        await this.projection.markNotFound(key).catch((markError: unknown) => {
+        await this.projection.markNotFound(slug).catch((markError: unknown) => {
           this.logger.warn(
-            `Could not mark ${key} not found: ${String(markError)}`,
+            `Could not mark ${slug} not found: ${String(markError)}`,
           );
         });
       }
-      this.recordFailure(key, notFound, error);
+      this.recordFailure(slug, notFound, error);
       throw error;
     }
   }
 
-  private recordFailure(key: string, notFound: boolean, error: unknown) {
+  private recordFailure(slug: string, notFound: boolean, error: unknown) {
+    const key = detailKey(slug);
     const now = Date.now();
     const count = (this.failures.get(key)?.count ?? 0) + 1;
     const wait = Math.min(
@@ -249,11 +322,11 @@ export class AnimeDetailFlight implements OnModuleDestroy {
     this.remember(
       this.failures,
       key,
-      { count, retryAt: now + wait, notFound },
+      { slug, count, retryAt: now + wait, notFound },
       MAX_FAILURES,
     );
     this.logger.warn(
-      `Detail of ${key} failed (${count} in a row), next attempt in ${Math.round(
+      `Detail of ${slug} failed (${count} in a row), next attempt in ${Math.round(
         wait / 60_000,
       )} min: ${error instanceof Error ? error.message : String(error)}`,
     );
@@ -288,10 +361,17 @@ export class AnimeDetailFlight implements OnModuleDestroy {
     }
   }
 
-  private wait<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  private wait<T>(
+    promise: Promise<T>,
+    signal?: AbortSignal,
+    onLeave?: () => void,
+  ): Promise<T> {
     if (!signal) return promise;
     return new Promise<T>((resolve, reject) => {
-      const onAbort = () => reject(abortError(signal));
+      const onAbort = () => {
+        reject(abortError(signal));
+        onLeave?.();
+      };
       signal.addEventListener('abort', onAbort, { once: true });
       promise.then(
         (value) => {
@@ -307,10 +387,15 @@ export class AnimeDetailFlight implements OnModuleDestroy {
   }
 }
 
-function detailKey(slug: string) {
+/** What one anime's flight, result and failure are kept under. */
+export function detailKey(slug: string) {
   return slug.trim().toLowerCase();
 }
 
-function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error ? signal.reason : new Error('Aborted');
+function abortError(signal?: AbortSignal): Error {
+  return signal?.reason instanceof Error ? signal.reason : new Error('Aborted');
+}
+
+function shutdownError() {
+  return new Error('AnimeDetailFlight is shutting down');
 }
