@@ -58,7 +58,18 @@ describe('detail refresh over the whole catalog', () => {
           availability: 'AVAILABLE',
           OR: [
             { detailFetchedAt: null },
-            { nextRefreshAt: { lte: expect.any(Date) as unknown } },
+            {
+              status: { not: 'AIRING' },
+              nextRefreshAt: { lte: expect.any(Date) as unknown },
+            },
+            {
+              status: { in: ['UPCOMING', 'PAUSED'] },
+              nextEpisodeAt: { lte: expect.any(Date) as unknown },
+            },
+            {
+              status: 'AIRING',
+              detailFetchedAt: { lte: expect.any(Date) as unknown },
+            },
           ],
         },
         orderBy: [

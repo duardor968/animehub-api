@@ -297,6 +297,25 @@ describe('schedule season rollover and finale publication', () => {
     expect(h.homeStore.read).toHaveBeenCalledTimes(1);
     expect(h.source.getHome).not.toHaveBeenCalled();
   });
+  it('refreshes detail through single-flight when /horario reports a newer episode', async () => {
+    const h = harness();
+    const fresh = h.add('fresh-airing', 12, hoursAgo(0.5));
+    fresh.anime.detailFetchedAt = hoursAgo(24);
+    h.source.getSchedule.mockResolvedValue([
+      { anime: fresh.anime, episode: fresh.episode },
+    ]);
+    h.source.getAnime.mockResolvedValue({ ...fresh.anime, status: 'AIRING' });
+
+    await h.service.refresh();
+
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(h.source.getAnime).toHaveBeenCalledWith('fresh-airing');
+    expect(h.projection.upsertDetail).toHaveBeenCalledTimes(1);
+
+    // Subsequent refresh sees detailFetchedAt >= publishedAt and makes 0 calls.
+    await h.service.refresh();
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('ScheduleRefreshScheduler startup stagger', () => {

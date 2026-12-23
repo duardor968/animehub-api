@@ -13,7 +13,10 @@ import {
   serializeEpisode,
   serializeFeatured,
 } from '../common/serializers';
-import { summaryNeedsDetail } from '../projection/projection.service';
+import {
+  ProjectionService,
+  summaryNeedsDetail,
+} from '../projection/projection.service';
 import type { SourceHome } from '../source/source.types';
 import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
@@ -47,6 +50,8 @@ export class HomeService implements OnModuleDestroy {
     private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
       source,
     ),
+    @Optional()
+    private readonly projection?: ProjectionService,
   ) {}
 
   onModuleDestroy() {
@@ -213,6 +218,10 @@ export class HomeService implements OnModuleDestroy {
           result.partial,
           Math.max(1, deadline - Date.now()),
         );
+      // After publishing and releasing the lease, refresh details for any work
+      // that just published a newer episode (event-driven airing refresh).
+      if (!controller.signal.aborted)
+        await this.refreshNewlyPublished(home, controller.signal);
       outcome = result.partial ? 'partial' : 'published';
       this.failures = 0;
       this.retryAt = 0;
@@ -288,6 +297,52 @@ export class HomeService implements OnModuleDestroy {
             await this.store.enrichDetail(detail, lease, signal, deadline);
           } catch {
             /* Display metadata is best effort within this job's budget. */
+          }
+        }
+      }),
+    );
+  }
+
+  private async refreshNewlyPublished(home: SourceHome, signal: AbortSignal) {
+    if (!this.projection || home.recentEpisodes.length === 0) return;
+    const now = new Date();
+    const publishedByAnime = new Map<
+      string,
+      { slug: string; publishedAt: Date }
+    >();
+    for (const { anime, episode } of home.recentEpisodes) {
+      const publishedAt = episode.publishedAt;
+      if (!publishedAt || publishedAt > now) continue;
+      const existing = publishedByAnime.get(anime.id);
+      if (!existing || publishedAt > existing.publishedAt) {
+        publishedByAnime.set(anime.id, { slug: anime.slug, publishedAt });
+      }
+    }
+    if (publishedByAnime.size === 0) return;
+    let stored;
+    try {
+      stored = await this.store.findStored([...publishedByAnime.keys()]);
+    } catch {
+      return;
+    }
+    const slugs = [...publishedByAnime.entries()]
+      .filter(([sourceId, { publishedAt }]) => {
+        const known = stored.get(sourceId);
+        return !known?.detailFetchedAt || known.detailFetchedAt < publishedAt;
+      })
+      .map(([, { slug }]) => slug);
+    if (slugs.length === 0) return;
+    let index = 0;
+    await Promise.allSettled(
+      Array.from({ length: Math.min(2, slugs.length) }, async () => {
+        while (index < slugs.length && !signal.aborted) {
+          const slug = slugs[index++];
+          try {
+            const detail = await this.detailFlight.get(slug, signal);
+            signal.throwIfAborted();
+            await this.projection!.upsertDetail(detail);
+          } catch {
+            /* Best-effort event-driven refresh; never fails home publication. */
           }
         }
       }),

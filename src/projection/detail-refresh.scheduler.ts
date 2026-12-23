@@ -20,12 +20,15 @@ const BUDGET_MS = 2 * 60_000;
 const BATCH_SIZE = 20;
 /** Pause after every source request: one at a time, never back to back. */
 const SOURCE_GAP_MS = 1_000;
+const DAY_MS = 86_400_000;
 export const DETAIL_REFRESH_STARTUP_DELAY_MS = 20_000;
 
 /**
  * Keeps the detail (status, genres, dates, score, votes, episodes and
  * relations) of every available anime: the never fetched first, then those
- * due at their status's cadence (including AIRING at its 15-minute TTL).
+ * due at their status's cadence and due premieres. Airing series are renewed
+ * once a day here; Home and Schedule trigger immediate event-driven refreshes
+ * whenever a new episode publishes.
  */
 @Injectable()
 export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
@@ -84,7 +87,18 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
           where: {
             slug: { notIn: [...this.retries.keys()] },
             availability: 'AVAILABLE',
-            OR: [{ detailFetchedAt: null }, { nextRefreshAt: { lte: now } }],
+            OR: [
+              { detailFetchedAt: null },
+              { status: { not: 'AIRING' }, nextRefreshAt: { lte: now } },
+              {
+                status: { in: ['UPCOMING', 'PAUSED'] },
+                nextEpisodeAt: { lte: now },
+              },
+              {
+                status: 'AIRING',
+                detailFetchedAt: { lte: new Date(now.getTime() - DAY_MS) },
+              },
+            ],
           },
           orderBy: [
             { detailFetchedAt: { sort: 'asc', nulls: 'first' } },

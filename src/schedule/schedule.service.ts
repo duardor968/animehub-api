@@ -157,6 +157,24 @@ export class ScheduleService {
             where: { animeId: anime.id, publishedAt: { not: null } },
             orderBy: { number: 'desc' },
           });
+      if (
+        item.episode?.publishedAt &&
+        item.episode.publishedAt <= now &&
+        (!anime.detailFetchedAt ||
+          anime.detailFetchedAt < item.episode.publishedAt)
+      ) {
+        const detail = await this.detailFlight
+          .get(anime.slug)
+          .catch((error: unknown) => {
+            this.logger.warn(
+              `Schedule detail refresh failed for ${anime.slug}: ${String(error)}`,
+            );
+            return null;
+          });
+        if (detail) {
+          await this.projection.upsertDetail(detail);
+        }
+      }
       if (!episode) continue;
       entries.set(anime.id, {
         animeId: anime.id,

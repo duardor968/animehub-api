@@ -1,6 +1,10 @@
 import { vi } from 'vitest';
 import { SnapshotKind } from '../generated/prisma/enums';
-import type { StoredSummary } from '../projection/projection.service';
+import type {
+  ProjectionService,
+  StoredSummary,
+} from '../projection/projection.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import type {
   SourceAnimeSummary,
@@ -425,5 +429,67 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     expect([1, 2, 3, 4, 5, 6, 30].map(homeBackoffMs)).toEqual([
       30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000,
     ]);
+  });
+
+  it('refreshes detail through single-flight when a newly published episode appears in recentEpisodes', async () => {
+    const { store, snapshots, source, detail } = createHarness();
+    snapshots
+      .filter((snapshot) => snapshot.kind !== SnapshotKind.HOME_RECENT_EPISODES)
+      .forEach((snapshot) => {
+        snapshot.nextRefreshAt = new Date(Date.now() + 60_000);
+      });
+    const detailPayload = {
+      ...sourceAnime,
+      alternativeTitle: null,
+      trailerUrl: null,
+      endDate: null,
+      nextEpisodeAt: null,
+      episodeCount: 12,
+      score: null,
+      votes: null,
+      episodes: [sourceEpisode],
+      relations: [],
+    };
+    detail.mockResolvedValue(detailPayload as never);
+    const storedMap = new Map<string, StoredSummary>([
+      [
+        sourceAnime.id,
+        {
+          sourceId: sourceAnime.id,
+          title: sourceAnime.title,
+          synopsis: sourceAnime.synopsis,
+          detailFetchedAt: new Date(
+            sourceEpisode.publishedAt!.getTime() - 60_000,
+          ),
+          nextRefreshAt: new Date(Date.now() - 1_000),
+          category: { slug: 'tv-anime' },
+        },
+      ],
+    ]);
+    store.findStored.mockImplementation(() => Promise.resolve(storedMap));
+    const projection = {
+      upsertDetail: vi.fn(() => {
+        storedMap.get(sourceAnime.id)!.detailFetchedAt = new Date();
+        return Promise.resolve({});
+      }),
+    };
+    const service = new HomeService(
+      store as unknown as HomeStore,
+      source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(source as unknown as AnimeAv1Service),
+      projection as unknown as ProjectionService,
+    );
+
+    await service.refreshIfDue();
+    expect(detail).toHaveBeenCalledTimes(1);
+    expect(detail).toHaveBeenCalledWith(
+      sourceAnime.slug,
+      expect.any(AbortSignal),
+    );
+    expect(projection.upsertDetail).toHaveBeenCalledWith(detailPayload);
+
+    // Once detailFetchedAt >= episode.publishedAt, the next home tick does not re-fetch.
+    await service.refreshIfDue();
+    expect(detail).toHaveBeenCalledTimes(1);
   });
 });

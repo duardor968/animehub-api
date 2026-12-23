@@ -112,20 +112,22 @@ export class AnimeService {
         'Anime is no longer available at the source.',
       );
     }
-    // Episode availability is the fast-moving part of an airing title. getAnime
-    // normally revalidates stale details in the background, but querying the
-    // episode table before that refresh completes recreates the same "first
-    // visitor sees the old episode list" bug as Home. Await the existing
-    // single-flight refresh for airing series, within the same deadline.
+    // Home and Schedule trigger event-driven refreshes when a new episode
+    // publishes, and DetailRefreshScheduler catches due premieres. Serve the
+    // stored episode list immediately and revalidate stale details in the
+    // background; only the first-ever detail fetch above blocks.
     const now = new Date();
     const premiereIsDue =
       (anime.status === 'UPCOMING' || anime.status === 'PAUSED') &&
       anime.nextEpisodeAt !== null &&
       anime.nextEpisodeAt <= now;
     const canStillGainEpisodes = anime.status !== 'FINISHED';
-    if (canStillGainEpisodes && (anime.nextRefreshAt <= now || premiereIsDue)) {
-      await this.refreshWithin(slug, deadline);
-      anime = await this.prisma.anime.findUniqueOrThrow({ where: { slug } });
+    if (
+      anime.detailFetchedAt &&
+      canStillGainEpisodes &&
+      (anime.nextRefreshAt <= now || premiereIsDue)
+    ) {
+      this.refreshInBackground(slug, 'expired episodes');
     }
     const perPage = 50;
     const [episodes, totalRecords, bounds] = await Promise.all([
@@ -181,22 +183,25 @@ export class AnimeService {
   }
 
   private refresh(slug: string) {
-    const active = this.refreshes.get(slug);
+    const key = slug.trim().toLowerCase();
+    const active = this.refreshes.get(key);
     if (active) return active;
     const promise = (async () => {
       try {
-        const source = await this.detailFlight.get(slug);
+        const source = await this.detailFlight.get(key);
         await this.projection.upsertDetail(source);
       } catch (error) {
         if (error instanceof AnimeAv1NotFoundError) {
-          await this.projection.markNotFound(slug);
+          await this.projection.markNotFound(key);
           const cached = await this.prisma.anime.findUnique({
-            where: { slug },
+            where: { slug: key },
           });
           if (!cached) throw new NotFoundException('Anime not found.');
           return;
         }
-        const cached = await this.prisma.anime.findUnique({ where: { slug } });
+        const cached = await this.prisma.anime.findUnique({
+          where: { slug: key },
+        });
         if (!cached) {
           throw new ServiceUnavailableException(
             'AnimeAV1 is temporarily unavailable.',
@@ -207,8 +212,8 @@ export class AnimeService {
         // catch can log the source failure before serving that cached record.
         throw error;
       }
-    })().finally(() => this.refreshes.delete(slug));
-    this.refreshes.set(slug, promise);
+    })().finally(() => this.refreshes.delete(key));
+    this.refreshes.set(key, promise);
     return promise;
   }
 

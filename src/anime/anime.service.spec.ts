@@ -142,7 +142,7 @@ function createHarness(options: HarnessOptions = {}) {
 }
 
 describe('AnimeService episode freshness', () => {
-  it('does not read cached episodes until an airing-title refresh completes', async () => {
+  it('returns cached episodes immediately on a stale airing work and triggers one background refresh', async () => {
     const { service, prisma, source } = createHarness();
     let resolveSource!: (detail: SourceAnimeDetail) => void;
     source.getAnime.mockImplementation(
@@ -152,19 +152,69 @@ describe('AnimeService episode freshness', () => {
         }),
     );
 
-    const responsePromise = service.getEpisodes('airing-show', 1);
+    const response = await service.getEpisodes('airing-show', 1);
+
+    expect(response.data.map((episode) => episode.number)).toEqual([8]);
+    expect(prisma.episode.findMany).toHaveBeenCalledTimes(1);
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+    // Concurrent/subsequent call while background refresh is still running
+    // shares the same flight and does not issue a second upstream request.
+    await service.getEpisodes('airing-show', 1);
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+    resolveSource({
+      ...sourceDetail,
+      episodes: [
+        {
+          ...cachedEpisode,
+          id: 'episode-9',
+          number: 9,
+          title: 'Episode 9',
+          sourcePath: '/media/airing-show/9',
+        },
+      ],
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+
+    const refreshed = await service.getEpisodes('airing-show', 1);
+    expect(refreshed.data.map((episode) => episode.number)).toEqual([8, 9]);
+  });
+
+  it('keeps the first-ever getEpisodes fetch synchronous when uncached or never detailed', async () => {
+    const premiere: SourceEpisode = {
+      id: 'episode-1',
+      number: 1,
+      title: 'Episode 1',
+      imageUrl: 'https://cdn.test/premiere.jpg',
+      sourcePath: '/media/airing-show/1',
+      publishedAt: new Date('2026-08-26T18:00:00.000Z'),
+    };
+    const { service, prisma, source } = createHarness({
+      cached: false,
+      initialEpisodes: [],
+    });
+    let resolveSource!: (detail: SourceAnimeDetail) => void;
+    source.getAnime.mockImplementation(
+      () =>
+        new Promise<SourceAnimeDetail>((resolve) => {
+          resolveSource = resolve;
+        }),
+    );
+
+    const pending = service.getEpisodes('airing-show', 1);
     await new Promise<void>((resolve) => setImmediate(resolve));
 
     expect(source.getAnime).toHaveBeenCalledTimes(1);
     expect(prisma.episode.findMany).not.toHaveBeenCalled();
-    resolveSource(sourceDetail);
-    const response = await responsePromise;
 
-    expect(response.data.map((episode) => episode.number)).toEqual([8]);
+    resolveSource({ ...sourceDetail, episodes: [premiere] });
+    const response = await pending;
+    expect(response.data.map((episode) => episode.number)).toEqual([1]);
     expect(prisma.episode.findMany).toHaveBeenCalledTimes(1);
   });
 
-  it('falls back to cached episodes when AnimeAV1 is unavailable', async () => {
+  it('serves cached episodes immediately when background refresh fails', async () => {
     const { service, source } = createHarness();
     source.getAnime.mockRejectedValue(new Error('upstream unavailable'));
 
@@ -175,7 +225,7 @@ describe('AnimeService episode freshness', () => {
   });
 
   it.each(['UPCOMING', 'PAUSED'] as const)(
-    'waits through a due %s return and returns its new episode instead of the cached list',
+    'serves stored episodes and triggers background refresh on a due %s return',
     async (status) => {
       const premiereEpisode: SourceEpisode = {
         id: 'episode-1',
@@ -200,11 +250,14 @@ describe('AnimeService episode freshness', () => {
         episodes: [premiereEpisode],
       });
 
-      const response = await service.getEpisodes('airing-show', 1);
-
+      const first = await service.getEpisodes('airing-show', 1);
+      expect(first.data).toEqual([]);
       expect(source.getAnime).toHaveBeenCalledTimes(1);
-      expect(response.data.map((episode) => episode.number)).toEqual([1]);
-      expect(response.meta.totalRecords).toBe(1);
+
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const second = await service.getEpisodes('airing-show', 1);
+      expect(second.data.map((episode) => episode.number)).toEqual([1]);
+      expect(second.meta.totalRecords).toBe(1);
     },
   );
 });
