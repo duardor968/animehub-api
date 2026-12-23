@@ -10,5 +10,6 @@ import { HomeStore } from './home-store';
   imports: [SourceModule, ProjectionModule],
   controllers: [HomeController],
   providers: [HomeStore, HomeService, HomeRefreshScheduler],
+  exports: [HomeStore],
 })
 export class HomeModule {}

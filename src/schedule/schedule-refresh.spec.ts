@@ -1,8 +1,16 @@
+import { ConfigService } from '@nestjs/config';
 import { vi } from 'vitest';
+import { SnapshotKind } from '../generated/prisma/enums';
+import { HomeStore } from '../home/home-store';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { SOURCE_WAIT_MS } from '../source/source-wait';
+import {
+  SCHEDULE_REFRESH_INTERVAL_MS,
+  SCHEDULE_STARTUP_DELAY_MS,
+  ScheduleRefreshScheduler,
+} from './schedule-refresh.scheduler';
 import { ScheduleService } from './schedule.service';
 
 const now = new Date('2026-09-28T20:00:00Z');
@@ -61,19 +69,27 @@ function harness() {
           .map((x) => ({ anime: x.anime, episode: x.episode })),
       ),
     ),
-    getHome: vi.fn(() =>
-      Promise.resolve({
-        recentEpisodes: [] as Array<{
-          anime: ReturnType<typeof anime>;
-          episode: ReturnType<typeof episode>;
-        }>,
-      }),
-    ),
+    getHome: vi.fn(() => {
+      throw new Error('ScheduleService must not call source.getHome()');
+    }),
     getAnime: vi.fn((slug: string) =>
       Promise.resolve({
         ...anime(slug),
         status: 'FINISHED',
       }),
+    ),
+  };
+  const homeStore = {
+    read: vi.fn(() =>
+      Promise.resolve([
+        {
+          kind: SnapshotKind.HOME_RECENT_EPISODES,
+          items: [] as Array<{
+            anime: ReturnType<typeof anime>;
+            episode: ReturnType<typeof episode>;
+          }>,
+        },
+      ]),
     ),
   };
   const prisma = {
@@ -123,8 +139,9 @@ function harness() {
     prisma as unknown as PrismaService,
     projection as unknown as ProjectionService,
     source as unknown as AnimeAv1Service,
+    homeStore as unknown as HomeStore,
   );
-  return { service, source, projection, snapshot, add };
+  return { service, source, homeStore, projection, snapshot, add };
 }
 
 describe('schedule season rollover and finale publication', () => {
@@ -182,27 +199,34 @@ describe('schedule season rollover and finale publication', () => {
     const final = h.add('liar-game', 26, hoursAgo(3));
     final.anime.episodeCount = 26;
     final.anime.detailFetchedAt = hoursAgo(170);
-    h.source.getHome.mockResolvedValue({ recentEpisodes: [final] });
+    h.homeStore.read.mockResolvedValue([
+      { kind: SnapshotKind.HOME_RECENT_EPISODES, items: [final] },
+    ]);
     h.source.getAnime.mockResolvedValue({ ...final.anime, status: 'FINISHED' });
     const result = await h.service.getSchedule();
     expect(result.data.find((x) => x.anime.slug === 'liar-game')).toMatchObject(
       { latestEpisode: { number: 26 }, isFinalEpisode: true },
     );
+    expect(h.source.getHome).not.toHaveBeenCalled();
     expect(h.source.getAnime).toHaveBeenCalledTimes(1);
     await h.service.refresh();
     expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(h.source.getHome).not.toHaveBeenCalled();
   });
   it('does not mistake an old episode for the final based on series status alone', async () => {
     const h = harness();
     const final = h.add('incomplete', 11, hoursAgo(3));
     final.anime.status = 'FINISHED';
     final.anime.episodeCount = 12;
-    h.source.getHome.mockResolvedValue({ recentEpisodes: [final] });
+    h.homeStore.read.mockResolvedValue([
+      { kind: SnapshotKind.HOME_RECENT_EPISODES, items: [final] },
+    ]);
     expect(
       (await h.service.getSchedule()).data.some(
         (x) => x.anime.slug === 'incomplete',
       ),
     ).toBe(false);
+    expect(h.source.getHome).not.toHaveBeenCalled();
   });
   it('bounds the wait when a source hangs', async () => {
     const h = harness();
@@ -215,23 +239,28 @@ describe('schedule season rollover and finale publication', () => {
     const h = harness();
     await Promise.all([h.service.refresh(), h.service.refresh()]);
     expect(h.source.getSchedule).toHaveBeenCalledTimes(1);
+    expect(h.source.getHome).not.toHaveBeenCalled();
   });
   it('updates the roster even if the supplementary recent feed fails', async () => {
     const h = harness();
-    h.source.getHome.mockRejectedValue(new Error('feed offline'));
+    h.homeStore.read.mockRejectedValue(new Error('feed offline'));
     expect((await h.service.getSchedule()).data).toHaveLength(18);
+    expect(h.source.getHome).not.toHaveBeenCalled();
   });
   it('preserves a known recent finale if it has left the recent feed', async () => {
     const h = harness();
     const item = h.add('finale', 12, hoursAgo(3));
     item.anime.status = 'FINISHED';
     h.snapshot.items.push(item);
-    h.source.getHome.mockResolvedValue({ recentEpisodes: [] });
+    h.homeStore.read.mockResolvedValue([
+      { kind: SnapshotKind.HOME_RECENT_EPISODES, items: [] },
+    ]);
     expect(
       (await h.service.getSchedule()).data.find(
         (x) => x.anime.slug === 'finale',
       )?.isFinalEpisode,
     ).toBe(true);
+    expect(h.source.getHome).not.toHaveBeenCalled();
   });
   it('omits series the source still lists weeks after their last episode', async () => {
     const h = harness();
@@ -261,5 +290,40 @@ describe('schedule season rollover and finale publication', () => {
         (x) => x.anime.slug === 'finale',
       ),
     ).toBe(false);
+  });
+  it('reads HomeStore instead of fetching upstream Home during schedule refresh', async () => {
+    const h = harness();
+    await h.service.refresh();
+    expect(h.homeStore.read).toHaveBeenCalledTimes(1);
+    expect(h.source.getHome).not.toHaveBeenCalled();
+  });
+});
+
+describe('ScheduleRefreshScheduler startup stagger', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('staggers startup before running periodic schedule refreshes', async () => {
+    vi.useFakeTimers();
+    const refresh = vi.fn(() => Promise.resolve());
+    const scheduler = new ScheduleRefreshScheduler(
+      new ConfigService({ JOBS_ENABLED: 'true' }),
+      { refresh } as unknown as ScheduleService,
+    );
+
+    scheduler.onModuleInit();
+    expect(refresh).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(SCHEDULE_STARTUP_DELAY_MS - 1);
+    expect(refresh).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(SCHEDULE_REFRESH_INTERVAL_MS);
+    expect(refresh).toHaveBeenCalledTimes(2);
+
+    scheduler.onModuleDestroy();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_REFRESH_INTERVAL_MS);
+    expect(refresh).toHaveBeenCalledTimes(2);
   });
 });

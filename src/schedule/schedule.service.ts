@@ -1,16 +1,19 @@
 import {
   Injectable,
   Logger,
+  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { SnapshotKind } from '../generated/prisma/enums';
 import { ScheduleResponseDto } from '../common/contracts';
 import { serializeAnime, serializeEpisode } from '../common/serializers';
+import { HomeStore } from '../home/home-store';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   latestEpisodeUpdate,
   ProjectionService,
 } from '../projection/projection.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { waitForSource } from '../source/source-wait';
 import { SourceEpisode } from '../source/source.types';
@@ -80,6 +83,11 @@ export class ScheduleService {
     private readonly prisma: PrismaService,
     private readonly projection: ProjectionService,
     private readonly source: AnimeAv1Service,
+    private readonly homeStore: HomeStore,
+    @Optional()
+    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
+      source,
+    ),
   ) {}
 
   async getSchedule(): Promise<ScheduleResponseDto> {
@@ -158,11 +166,15 @@ export class ScheduleService {
     }
 
     // The source removes completed shows from /horario on their final day.
-    // Its recent-publication feed supplies the actual final episode timestamp.
+    // The stored HomeStore recent-episodes snapshot supplies the final episode
+    // timestamp without duplicating upstream Home fetches.
     // Refresh details only after a new publication, including an early FINISHED
     // flag that still points at the penultimate episode.
-    const recent = await this.source.getHome().then(
-      (home) => home.recentEpisodes,
+    const recent = await this.homeStore.read().then(
+      (snapshots) =>
+        snapshots.find(
+          (snapshot) => snapshot.kind === SnapshotKind.HOME_RECENT_EPISODES,
+        )?.items ?? [],
       (error: unknown) => {
         this.logger.warn(
           `Recent schedule releases unavailable: ${String(error)}`,
@@ -171,22 +183,22 @@ export class ScheduleService {
       },
     );
     for (const item of recent) {
-      const publishedAt = item.episode.publishedAt;
+      const { anime, episode } = item;
+      const publishedAt = episode?.publishedAt;
       if (
+        !episode ||
         !publishedAt ||
         publishedAt > now ||
         now.getTime() - publishedAt.getTime() >= FINALE_WINDOW_MS
       )
         continue;
-      const anime = await this.projection.upsertAnime(item.anime);
-      const episode = await this.observeEpisode(anime.id, item.episode);
       let metadata: { status: string; episodeCount: number | null } = anime;
       if (!anime.detailFetchedAt || anime.detailFetchedAt < publishedAt) {
-        const detail = await this.source
-          .getAnime(item.anime.slug)
+        const detail = await this.detailFlight
+          .get(anime.slug)
           .catch((error: unknown) => {
             this.logger.warn(
-              `Finale detail refresh failed for ${item.anime.slug}: ${String(error)}`,
+              `Finale detail refresh failed for ${anime.slug}: ${String(error)}`,
             );
             return null;
           });

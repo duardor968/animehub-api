@@ -12,11 +12,14 @@ import { ScheduleService } from './schedule.service';
 // the source. This decouples freshness from visitor traffic, so the first visitor
 // after a new episode airs already sees it — no "warm-up" refresh needed.
 export const SCHEDULE_REFRESH_INTERVAL_MS = 4 * 60_000;
+export const SCHEDULE_STARTUP_DELAY_MS = 12_000;
 
 @Injectable()
 export class ScheduleRefreshScheduler implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(ScheduleRefreshScheduler.name);
+  private startupTimer?: NodeJS.Timeout;
   private timer?: NodeJS.Timeout;
+  private stopped = false;
 
   constructor(
     private readonly config: ConfigService,
@@ -25,16 +28,23 @@ export class ScheduleRefreshScheduler implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     if (this.config.get<string>('JOBS_ENABLED', 'true') === 'false') return;
-    // Warm on boot so the first visitor usually needs no synchronous refresh.
-    this.runRefresh();
-    this.timer = setInterval(
-      () => this.runRefresh(),
-      SCHEDULE_REFRESH_INTERVAL_MS,
-    );
-    this.timer.unref?.();
+    // Stagger startup after HomeRefreshScheduler so HomeStore is already warm.
+    this.startupTimer = setTimeout(() => {
+      this.startupTimer = undefined;
+      if (this.stopped) return;
+      this.runRefresh();
+      this.timer = setInterval(
+        () => this.runRefresh(),
+        SCHEDULE_REFRESH_INTERVAL_MS,
+      );
+      this.timer.unref?.();
+    }, SCHEDULE_STARTUP_DELAY_MS);
+    this.startupTimer.unref?.();
   }
 
   onModuleDestroy() {
+    this.stopped = true;
+    if (this.startupTimer) clearTimeout(this.startupTimer);
     if (this.timer) clearInterval(this.timer);
   }
 
