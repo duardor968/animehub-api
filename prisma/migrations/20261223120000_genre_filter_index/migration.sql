@@ -3,28 +3,33 @@
 -- "Episode_animeId_number_idx" duplicated the unique index on the same
 -- columns, "Episode_animeId_number_key", which stays.
 --
--- The indexes are created before the drop, and every lock waits at most 5 s:
--- behind a long transaction the migration fails and is retried instead of
--- queueing every reader of these tables behind it. Prisma sends the file
--- outside a transaction block (SET LOCAL alone warns and does nothing), so
--- the file opens its own: the timeout applies and a failure leaves nothing.
+-- Each lock waits at most 5 s, so behind a long transaction the migration
+-- fails instead of queueing every reader of these tables behind it. One DO
+-- block keeps it all or nothing, and leaves no aborted transaction in which
+-- Prisma could not record the error: it prints it and stores it in "logs" of
+-- "_prisma_migrations".
 --
--- Down (revert by hand, then delete this migration's row from
--- "_prisma_migrations"):
+-- A failure changes nothing here but is NOT retried: every later
+-- `migrate deploy`, so every start of the API container, stops with P3009
+-- until the failed run is marked as rolled back. Once the blocking
+-- transaction is gone, with production's DATABASE_URL:
+--   ./node_modules/.bin/prisma migrate resolve --rolled-back 20261223120000_genre_filter_index
+-- and deploy again.
+--
+-- Down (revert by hand):
 --   CREATE INDEX "Episode_animeId_number_idx" ON "Episode"("animeId", "number");
 --   DROP INDEX "RemoteRequest_status_createdAt_idx";
 --   DROP INDEX "AnimeGenre_genreId_animeId_idx";
+--   DELETE FROM "_prisma_migrations" WHERE "migration_name" = '20261223120000_genre_filter_index';
 
-BEGIN;
-SET LOCAL lock_timeout = '5s';
+DO $$
+BEGIN
+  PERFORM set_config('lock_timeout', '5s', true);
 
--- CreateIndex
-CREATE INDEX "AnimeGenre_genreId_animeId_idx" ON "AnimeGenre"("genreId", "animeId");
+  CREATE INDEX "AnimeGenre_genreId_animeId_idx" ON "AnimeGenre"("genreId", "animeId");
+  CREATE INDEX "RemoteRequest_status_createdAt_idx" ON "RemoteRequest"("status", "createdAt");
 
--- CreateIndex
-CREATE INDEX "RemoteRequest_status_createdAt_idx" ON "RemoteRequest"("status", "createdAt");
-
--- DropIndex
-DROP INDEX "Episode_animeId_number_idx";
-
-COMMIT;
+  -- Last: it takes an exclusive lock on "Episode".
+  DROP INDEX "Episode_animeId_number_idx";
+END
+$$;
