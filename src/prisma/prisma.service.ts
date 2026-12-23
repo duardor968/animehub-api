@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PrismaPg } from '@prisma/adapter-pg';
-import { PrismaClient } from '../generated/prisma/client';
+import { Prisma, PrismaClient } from '../generated/prisma/client';
 
 /** The ?schema= of a connection string, if any. */
 export function databaseSchema(connectionString: string) {
@@ -48,8 +48,14 @@ export function createPrismaAdapter(
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleDestroy {
+  /** The quoted schema of the tables, for raw SQL (the adapter does not qualify it). */
+  readonly schema: Prisma.Sql;
+
   constructor(config: ConfigService) {
     super({ adapter: createPrismaAdapter(config, DATABASE_LIMITS) });
+    const schema =
+      databaseSchema(config.getOrThrow<string>('DATABASE_URL')) ?? 'public';
+    this.schema = Prisma.raw(`"${schema.replaceAll('"', '""')}"`);
   }
 
   async onModuleDestroy() {

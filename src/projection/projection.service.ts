@@ -186,9 +186,7 @@ export class ProjectionService {
       select: { contentHash: true, unchangedRefreshes: true },
     });
     const contentChanged = previous.contentHash !== contentHash;
-    for (const episode of source.episodes) {
-      await this.upsertEpisode(anime.id, episode);
-    }
+    await this.upsertEpisodes(anime.id, source.episodes);
     await this.replaceRelations(anime.id, source.relations);
     await this.prisma.anime.update({
       where: { id: anime.id },
@@ -251,6 +249,46 @@ export class ProjectionService {
         lastSeenAt: new Date(),
       },
     });
+  }
+
+  /**
+   * upsertEpisode for a whole episode list in one statement: new episodes are
+   * inserted, changed ones updated and unchanged ones left untouched (their
+   * lastSeenAt included). Episodes the list no longer has are kept.
+   */
+  private async upsertEpisodes(animeId: string, source: SourceEpisode[]) {
+    // One row per source id; the last listed wins, as with one upsert each.
+    const episodes = [
+      ...new Map(source.map((episode) => [episode.id, episode])).values(),
+    ];
+    if (episodes.length === 0) return;
+    const column = <T>(pick: (episode: SourceEpisode) => T) =>
+      episodes.map(pick);
+    await this.prisma.$executeRaw`
+      INSERT INTO ${this.prisma.schema}."Episode" AS e ("id", "sourceId", "animeId", "number", "title", "imageUrl", "sourcePath", "publishedAt", "lastSeenAt", "updatedAt")
+      SELECT gen_random_uuid()::text, v."sourceId", ${animeId}, v."number", v."title", v."imageUrl", v."sourcePath",
+             v."publishedAt" AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC', now() AT TIME ZONE 'UTC'
+      FROM unnest(
+        ${column((episode) => episode.id)}::text[],
+        ${column((episode) => episode.number)}::double precision[],
+        ${column((episode) => episode.title)}::text[],
+        ${column((episode) => episode.imageUrl)}::text[],
+        ${column((episode) => episode.sourcePath)}::text[],
+        ${column((episode) => episode.publishedAt?.toISOString() ?? null)}::timestamptz[]
+      ) AS v("sourceId", "number", "title", "imageUrl", "sourcePath", "publishedAt")
+      ON CONFLICT ("sourceId") DO UPDATE SET
+        "animeId" = excluded."animeId",
+        "number" = excluded."number",
+        "title" = excluded."title",
+        "imageUrl" = excluded."imageUrl",
+        "sourcePath" = excluded."sourcePath",
+        -- A known publish time is never cleared (see upsertEpisode).
+        "publishedAt" = coalesce(excluded."publishedAt", e."publishedAt"),
+        "lastSeenAt" = excluded."lastSeenAt",
+        "updatedAt" = excluded."updatedAt"
+      WHERE (e."animeId", e."number", e."title", e."imageUrl", e."sourcePath", e."publishedAt")
+        IS DISTINCT FROM (excluded."animeId", excluded."number", excluded."title", excluded."imageUrl", excluded."sourcePath", coalesce(excluded."publishedAt", e."publishedAt"))
+    `;
   }
 
   async replaceSnapshot(
