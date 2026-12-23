@@ -19,10 +19,11 @@ import {
 import { ApiProblemResponses } from '../common/openapi-problem-responses';
 import {
   DESKTOP_RELEASE_CHANNELS,
+  DESKTOP_RELEASE_MANIFESTS,
   DesktopReleaseQueryDto,
   DesktopReleaseResponseDto,
 } from './desktop.dto';
-import { DesktopService } from './desktop.service';
+import { DesktopService, selectManifests } from './desktop.service';
 
 @ApiTags('desktop')
 @Controller('desktop/releases')
@@ -37,6 +38,17 @@ export class DesktopController {
       'Sirve el lanzamiento en caché para el canal indicado (por defecto stable), incluyendo kill-switch paused, versión mínima soportada, artefactos con espejos y manifiestos firmados.',
   })
   @ApiQuery({
+    name: 'manifests',
+    required: false,
+    description:
+      'Manifiestos de actualización que incluye la respuesta; los demás llegan a null. win64 o linuxX64 para el cliente de esa plataforma y none cuando no se actualiza nada (la Web): el manifiesto firmado es casi todo el peso de la respuesta.',
+    schema: {
+      type: 'string',
+      enum: [...DESKTOP_RELEASE_MANIFESTS],
+      default: 'all',
+    },
+  })
+  @ApiQuery({
     name: 'channel',
     required: false,
     schema: {
@@ -47,8 +59,11 @@ export class DesktopController {
   })
   @ApiOkResponse({ type: DesktopReleaseResponseDto })
   @ApiProblemResponses(400, 404, 429, 500, 503)
-  getLatest(@Query() query: DesktopReleaseQueryDto) {
-    return this.desktopService.getLatest(query.channel);
+  async getLatest(@Query() query: DesktopReleaseQueryDto) {
+    return selectManifests(
+      await this.desktopService.getLatest(query.channel),
+      query.manifests,
+    );
   }
 
   @Post('sync')

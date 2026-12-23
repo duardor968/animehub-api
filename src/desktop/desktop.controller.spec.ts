@@ -175,6 +175,66 @@ describe('DesktopController HTTP boundary', () => {
     });
   });
 
+  it('keeps the default response byte for byte what installed clients read, and trims manifests only on request', async () => {
+    const win64 = {
+      url: 'https://github.com/duardor968/animehub-desktop/releases/download/v0.7.1/update-win64.json',
+      sha256: 'b'.repeat(64),
+      envelope: { signature: 'sig', manifest: { files: ['x'.repeat(2048)] } },
+    };
+    const linuxX64 = {
+      url: 'https://github.com/duardor968/animehub-desktop/releases/download/v0.7.1/update-linux-x64.json',
+      sha256: 'c'.repeat(64),
+      envelope: { signature: 'sig', manifest: { files: ['y'.repeat(2048)] } },
+    };
+    currentRow = { ...releaseRow, manifests: { win64, linuxX64 } };
+    // The literal shape and key order the 0.5-0.7.1 updaters parse.
+    const shipped = JSON.stringify({
+      data: {
+        version: '0.5.0',
+        tag: 'v0.5.0',
+        channel: 'stable',
+        publishedAt: '2026-11-27T18:00:00.000Z',
+        notes: 'Release notes',
+        releaseUrl:
+          'https://github.com/duardor968/animehub-desktop/releases/tag/v0.5.0',
+        paused: false,
+        minSupportedVersion: null,
+        assets: releaseRow.assets,
+        manifests: { win64, linuxX64 },
+      },
+    });
+    const get = (query: string) =>
+      app.inject({
+        method: 'GET',
+        url: `/api/v1/desktop/releases/latest${query}`,
+      });
+
+    for (const query of ['', '?channel=stable', '?manifests=all']) {
+      const response = await get(query);
+      expect(response.statusCode).toBe(200);
+      expect(response.body).toBe(shipped);
+    }
+
+    const forWindows = await get('?channel=stable&manifests=win64');
+    const forLinux = await get('?manifests=linuxX64');
+    const forWeb = await get('?manifests=none');
+    const shippedData = (JSON.parse(shipped) as { data: object }).data;
+    expect(forWindows.json()).toEqual({
+      data: { ...shippedData, manifests: { win64, linuxX64: null } },
+    });
+    expect(forLinux.json()).toEqual({
+      data: { ...shippedData, manifests: { win64: null, linuxX64 } },
+    });
+    expect(forWeb.json()).toEqual({
+      data: { ...shippedData, manifests: { win64: null, linuxX64: null } },
+    });
+    expect(forWeb.body.length).toBeLessThan(shipped.length / 4);
+    expect(forWindows.headers.etag).not.toBe(forWeb.headers.etag);
+
+    const invalid = await get('?manifests=linux-x64');
+    expect(invalid.statusCode).toBe(400);
+  });
+
   it('rejects unsupported channels with 400 Problem Details', async () => {
     const response = await app.inject({
       method: 'GET',

@@ -17,6 +17,7 @@ import {
   type DesktopReleaseAssetsDto,
   type DesktopReleaseDto,
   type DesktopReleaseManifestDto,
+  type DesktopReleaseManifestSelection,
   type DesktopReleaseManifestsDto,
   type DesktopReleaseResponseDto,
 } from './desktop.dto';
@@ -197,6 +198,28 @@ export function verifyWebhookSecret(
   if (!timingSafeEqual(expectedDigest, providedDigest)) {
     throw new UnauthorizedException('Invalid or missing bearer secret.');
   }
+}
+
+/**
+ * Keeps only the selected update manifests; the others come back as null. The
+ * signed envelopes are almost the whole response, and each client needs at
+ * most its own. `all` returns the response untouched.
+ */
+export function selectManifests(
+  response: DesktopReleaseResponseDto,
+  selection: DesktopReleaseManifestSelection,
+): DesktopReleaseResponseDto {
+  if (selection === 'all') return response;
+  const { manifests } = response.data;
+  return {
+    data: {
+      ...response.data,
+      manifests: {
+        win64: selection === 'win64' ? manifests.win64 : null,
+        linuxX64: selection === 'linuxX64' ? manifests.linuxX64 : null,
+      },
+    },
+  };
 }
 
 function resolveAssetSha256(

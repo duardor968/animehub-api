@@ -4,11 +4,26 @@ import { IsIn, IsOptional, IsString } from 'class-validator';
 export const DESKTOP_RELEASE_CHANNELS = ['stable'] as const;
 export type DesktopReleaseChannel = (typeof DESKTOP_RELEASE_CHANNELS)[number];
 
+/** Which update manifests the response carries; `all` is what shipped clients read. */
+export const DESKTOP_RELEASE_MANIFESTS = [
+  'all',
+  'win64',
+  'linuxX64',
+  'none',
+] as const;
+export type DesktopReleaseManifestSelection =
+  (typeof DESKTOP_RELEASE_MANIFESTS)[number];
+
 export class DesktopReleaseQueryDto {
   @IsOptional()
   @IsString()
   @IsIn(DESKTOP_RELEASE_CHANNELS)
   channel: DesktopReleaseChannel = 'stable';
+
+  @IsOptional()
+  @IsString()
+  @IsIn(DESKTOP_RELEASE_MANIFESTS)
+  manifests: DesktopReleaseManifestSelection = 'all';
 }
 
 export class DesktopReleaseAssetDto {
