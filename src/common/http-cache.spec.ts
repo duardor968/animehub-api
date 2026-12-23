@@ -14,7 +14,7 @@ import { DownloadJobsController } from '../downloads/download-jobs.controller';
 import { DownloadJobsService } from '../downloads/download-jobs.service';
 import { DownloadController } from '../downloads/download.controller';
 import { DownloadResolverService } from '../downloads/download-resolver.service';
-import { createFastifyAdapter, isHealthCheck } from '../fastify-adapter';
+import { createFastifyAdapter, isLivenessCheck } from '../fastify-adapter';
 import { HealthController } from '../health/health.controller';
 import { HealthService } from '../health/health.service';
 import { HomeController } from '../home/home.controller';
@@ -177,7 +177,10 @@ const freshness = {
     },
     {
       provide: HealthService,
-      useValue: { live: () => ({ status: 'live' }) },
+      useValue: {
+        live: () => ({ status: 'live' }),
+        ready: () => Promise.resolve({ status: 'ready' }),
+      },
     },
     {
       provide: DownloadResolverService,
@@ -443,7 +446,7 @@ describe('health checks and the rate limit', () => {
     await app.close();
   });
 
-  it('keeps health checks out of the rate limit', async () => {
+  it('keeps only the liveness check out of the rate limit', async () => {
     const statuses = new Set<number>();
     for (let call = 0; call < 12; call += 1) {
       const response = await app.inject({ url: '/api/v1/health/live' });
@@ -461,22 +464,30 @@ describe('health checks and the rate limit', () => {
     }
     expect(limited.at(-1)).toBe(429);
   });
+
+  it('limits readiness, which queries the database', async () => {
+    const statuses = [];
+    for (let call = 0; call < 6; call += 1) {
+      const response = await app.inject({
+        url: '/api/v1/health/ready',
+        remoteAddress: '203.0.113.9',
+      });
+      statuses.push(response.statusCode);
+    }
+    expect(statuses).toEqual([200, 200, 200, 200, 200, 429]);
+  });
 });
 
-describe('health check matching', () => {
-  it('matches health routes by route, never by raw URL', () => {
-    expect(
-      isHealthCheck({ routeOptions: { url: '/api/v1/health/live' } }),
-    ).toBe(true);
-    expect(
-      isHealthCheck({ routeOptions: { url: '/api/v1/health/ready' } }),
-    ).toBe(true);
-    expect(isHealthCheck({ routeOptions: { url: '/api/v1/home' } })).toBe(
-      false,
-    );
+describe('liveness check matching', () => {
+  it('matches the liveness route by route, never by raw URL', () => {
+    const matches = (url?: string) =>
+      isLivenessCheck({ routeOptions: { url } });
+    expect(matches('/api/v1/health/live')).toBe(true);
+    expect(matches('/api/v1/health/ready')).toBe(false);
+    expect(matches('/api/v1/home')).toBe(false);
     // Unmatched URLs (404) have no route.
-    expect(isHealthCheck({ routeOptions: {} })).toBe(false);
-    expect(isHealthCheck({})).toBe(false);
+    expect(matches()).toBe(false);
+    expect(isLivenessCheck({})).toBe(false);
   });
 });
 

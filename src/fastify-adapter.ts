@@ -35,24 +35,25 @@ export function parseTrustProxy(
     .filter(Boolean);
 }
 
-const HEALTH_ROUTE_PREFIX = '/api/v1/health/';
-
 /**
- * A request matched to a health route. The container polls one every 30 s:
+ * A request matched to the liveness route. The container polls it every 30 s:
  * it is kept out of the access log and of the rate limit. Matched by route,
- * not by raw URL, so no other path can pass for one.
+ * not by raw URL, so no other path can pass for it. Readiness queries the
+ * database, so it is limited and logged like any other route.
  */
-export function isHealthCheck(request: {
+export function isLivenessCheck(request: {
   routeOptions?: { url?: string };
 }): boolean {
-  return request.routeOptions?.url?.startsWith(HEALTH_ROUTE_PREFIX) === true;
+  return request.routeOptions?.url === '/api/v1/health/live';
 }
 
 export function createFastifyAdapter(logging = false): FastifyAdapter {
   return new FastifyAdapter({
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH },
-    logController: new LogController({ disableRequestLogging: isHealthCheck }),
+    logController: new LogController({
+      disableRequestLogging: isLivenessCheck,
+    }),
     logger: logging
       ? {
           level: process.env.LOG_LEVEL ?? 'info',

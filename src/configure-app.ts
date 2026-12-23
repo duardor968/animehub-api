@@ -8,7 +8,7 @@ import rateLimit from '@fastify/rate-limit';
 import { registerHttpCache } from './common/http-cache';
 import { NoStoreInterceptor } from './common/no-store.interceptor';
 import { ProblemDetailsFilter } from './common/problem-details.filter';
-import { isHealthCheck } from './fastify-adapter';
+import { isLivenessCheck } from './fastify-adapter';
 
 export async function configureApp(app: NestFastifyApplication) {
   const config = app.get(ConfigService);
@@ -57,7 +57,7 @@ export async function configureApp(app: NestFastifyApplication) {
     timeWindow: '1 minute',
     // The container health check must never spend, nor be refused by, a
     // client's quota.
-    allowList: (request) => isHealthCheck(request),
+    allowList: (request) => isLivenessCheck(request),
     // The plugin's default is a plain Error carrying statusCode 429, which the
     // Nest Fastify adapter does not map: it reached ProblemDetailsFilter as an
     // unknown error and went out as 500. Throw an HttpException instead; the
