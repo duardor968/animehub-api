@@ -25,6 +25,7 @@ describe('SitemapService', () => {
     );
     const service = new SitemapService({
       anime: { findMany },
+      snapshot: { findUnique: () => Promise.resolve({ id: 'pass' }) },
     } as unknown as PrismaService);
 
     await expect(service.getAnime()).resolves.toEqual({

@@ -276,6 +276,23 @@ describe.skipIf(!testUrl)('what the running API lets a cache keep', () => {
     );
   });
 
+  it('caches the sitemap only after a complete pass', async () => {
+    await projection.upsertAnime(listed('in-the-sitemap'));
+    const before = await get('/sitemap/anime');
+    expect(before).toMatchObject(notKept);
+    expect(before.body.data).not.toHaveLength(0);
+
+    await projection.replaceSnapshot(
+      CATALOG_PASS_KEY,
+      SnapshotKind.CATALOG,
+      [],
+      { ttlMinutes: 24 * 60 },
+    );
+    const after = await get('/sitemap/anime');
+    expect(after.cacheControl).toBe(PUBLIC_CACHE_CONTROL.sitemap);
+    expect(after.body).toEqual(before.body);
+  });
+
   it('answers 503 with no-store for a schedule never fetched, and caches a stored one', async () => {
     expect(await get('/schedule')).toMatchObject({
       status: 503,
