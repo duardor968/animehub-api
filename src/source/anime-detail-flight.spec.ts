@@ -230,7 +230,6 @@ describe('AnimeDetailFlight shared single-flight', () => {
     );
 
     const catalogService = new CatalogService(
-      new ConfigService({ DATABASE_URL: 'postgresql://user@localhost/db' }),
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
@@ -670,7 +669,6 @@ describe('AnimeDetailFlight failure memory and cooldown', () => {
       flight,
     );
     const catalogService = new CatalogService(
-      new ConfigService({ DATABASE_URL: 'postgresql://user@localhost/db' }),
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,

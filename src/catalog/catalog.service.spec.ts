@@ -1,5 +1,4 @@
 import { ServiceUnavailableException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
@@ -14,10 +13,6 @@ import {
   CatalogService,
   isDegenerateCatalogPage,
 } from './catalog.service';
-
-const config = new ConfigService({
-  DATABASE_URL: 'postgresql://user@localhost/animehub',
-});
 
 it('persists the relation graph fetched while enriching a new catalog entry', async () => {
   const entry = {
@@ -88,7 +83,6 @@ it('persists the relation graph fetched while enriching a new catalog entry', as
     getAnime: vi.fn().mockResolvedValue(detail),
   };
   const service = new CatalogService(
-    config,
     prisma as unknown as PrismaService,
     projection as unknown as ProjectionService,
     source as unknown as AnimeAv1Service,
@@ -177,7 +171,6 @@ describe('CatalogService out-of-range pages', () => {
       getAnime: vi.fn(),
     };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
@@ -234,7 +227,6 @@ describe('CatalogService out-of-range pages', () => {
       },
     };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       {} as ProjectionService,
       {} as AnimeAv1Service,
@@ -298,7 +290,6 @@ describe('CatalogService out-of-range pages', () => {
       getAnime: vi.fn(),
     };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
@@ -336,7 +327,6 @@ describe('CatalogService source deadline', () => {
     };
     const source = { getCatalog: vi.fn(() => new Promise(() => {})) };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       {} as ProjectionService,
       source as unknown as AnimeAv1Service,
@@ -381,7 +371,6 @@ describe('CatalogService source deadline', () => {
 describe('CatalogService suggestions', () => {
   it('suggests the most popular matches first, eight at most', async () => {
     const service = new CatalogService(
-      config,
       {} as PrismaService,
       {} as ProjectionService,
       {} as AnimeAv1Service,
@@ -443,7 +432,6 @@ describe('CatalogService long-stale pages', () => {
     };
     const source = { getCatalog: vi.fn(getCatalog), getAnime: vi.fn() };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
@@ -593,7 +581,6 @@ describe('CatalogService search refresh', () => {
       getAnime: vi.fn((slug: string) => Promise.resolve(summary(slug))),
     };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
@@ -685,7 +672,6 @@ describe('CatalogService search refresh', () => {
       },
     };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       {} as ProjectionService,
       {} as AnimeAv1Service,
@@ -749,7 +735,6 @@ describe('CatalogService search detail politeness', () => {
       getAnime: vi.fn(getAnime),
     };
     const service = new CatalogService(
-      config,
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,

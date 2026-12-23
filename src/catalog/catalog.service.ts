@@ -3,10 +3,8 @@ import {
   Logger,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { createHash } from 'node:crypto';
 import pLimit from 'p-limit';
-import { Prisma } from '../generated/prisma/client';
 import { SnapshotKind } from '../generated/prisma/enums';
 import {
   AnimeSummaryDto,
@@ -19,7 +17,7 @@ import {
   serializeCategory,
   sortByName,
 } from '../common/serializers';
-import { databaseSchema, PrismaService } from '../prisma/prisma.service';
+import { PrismaService } from '../prisma/prisma.service';
 import {
   bySlug,
   ProjectionService,
@@ -92,7 +90,6 @@ type Freshness = { fetchedAt: Date; nextRefreshAt: Date };
 export class CatalogService {
   private readonly logger = new Logger(CatalogService.name);
   private readonly refreshes = new Map<string, Promise<void>>();
-  private readonly schema: Prisma.Sql;
   // Every query reports the same years and taxonomy: read from Postgres and
   // shared in memory until a refresh stores more or the TTL passes.
   private storedYears: { value: Promise<StoredYears>; at: number } | null =
@@ -101,16 +98,11 @@ export class CatalogService {
     null;
 
   constructor(
-    config: ConfigService,
     private readonly prisma: PrismaService,
     private readonly projection: ProjectionService,
     private readonly source: AnimeAv1Service,
     private readonly detailFlight: AnimeDetailFlight,
-  ) {
-    const schema =
-      databaseSchema(config.getOrThrow<string>('DATABASE_URL')) ?? 'public';
-    this.schema = Prisma.raw(`"${schema.replaceAll('"', '""')}"`);
-  }
+  ) {}
 
   getCatalog(query: CatalogQueryDto): Promise<CatalogResponseDto> {
     return query.search?.trim()
@@ -132,7 +124,7 @@ export class CatalogService {
     query: CatalogQueryDto,
   ): Promise<CatalogResponseDto> {
     const page = query.page ?? 1;
-    const sql = catalogListing(this.schema, query);
+    const sql = catalogListing(this.prisma.schema, query);
     const rows = await this.prisma.$queryRaw<{ id: string; total: number }[]>(
       sql.page,
     );
