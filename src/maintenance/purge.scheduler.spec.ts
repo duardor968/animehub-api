@@ -2,6 +2,7 @@ import { ConfigService } from '@nestjs/config';
 import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import {
+  DOWNLOAD_JOB_PURGE_BATCH,
   DOWNLOAD_JOB_RETENTION_MS,
   PURGE_BATCH,
   PURGE_MAX_BATCHES,
@@ -64,10 +65,12 @@ describe('PurgeScheduler', () => {
           key: { not: 'catalog:pass' },
           nextRefreshAt: { lt: before(SEARCH_RETENTION_MS) },
         },
+        PURGE_BATCH,
       ],
       [
         prisma.downloadJob,
         { expiresAt: { lt: before(DOWNLOAD_JOB_RETENTION_MS) } },
+        DOWNLOAD_JOB_PURGE_BATCH,
       ],
       [
         prisma.remoteRequest,
@@ -75,13 +78,14 @@ describe('PurgeScheduler', () => {
           status: { in: ['accepted', 'cancelled', 'requires_attention'] },
           createdAt: { lt: before(REMOTE_REQUEST_RETENTION_MS) },
         },
+        PURGE_BATCH,
       ],
     ] as const;
-    for (const [model, where] of expected) {
+    for (const [model, where, take] of expected) {
       expect(model.findMany).toHaveBeenCalledExactlyOnceWith({
         where,
         select: { id: true },
-        take: PURGE_BATCH,
+        take,
       });
       // The delete repeats the filter: a row renewed since it was listed stays.
       expect(model.deleteMany).toHaveBeenCalledExactlyOnceWith({
@@ -92,15 +96,24 @@ describe('PurgeScheduler', () => {
 
   it('deletes a backlog larger than one batch in bounded statements', async () => {
     const { prisma, scheduler } = harness('true', false, 2 * PURGE_BATCH + 7);
+    prisma.downloadJob = table(2 * DOWNLOAD_JOB_PURGE_BATCH + 7);
     expect(await scheduler.purge()).toEqual({
       snapshots: 2 * PURGE_BATCH + 7,
-      downloadJobs: 2 * PURGE_BATCH + 7,
+      downloadJobs: 2 * DOWNLOAD_JOB_PURGE_BATCH + 7,
       remoteRequests: 2 * PURGE_BATCH + 7,
     });
-    const sizes = prisma.snapshot.deleteMany.mock.calls.map(
-      ([{ where }]) => where.AND[1].id.in.length,
-    );
-    expect(sizes).toEqual([PURGE_BATCH, PURGE_BATCH, 7]);
+    const sizes = (model: ReturnType<typeof table>) =>
+      model.deleteMany.mock.calls.map(
+        ([{ where }]) => where.AND[1].id.in.length,
+      );
+    expect(sizes(prisma.snapshot)).toEqual([PURGE_BATCH, PURGE_BATCH, 7]);
+    // A job cascades to an item per episode, so its statements take fewer.
+    expect(DOWNLOAD_JOB_PURGE_BATCH).toBeLessThanOrEqual(25);
+    expect(sizes(prisma.downloadJob)).toEqual([
+      DOWNLOAD_JOB_PURGE_BATCH,
+      DOWNLOAD_JOB_PURGE_BATCH,
+      7,
+    ]);
   });
 
   it('stops a run at its batch cap and resumes in the next one', async () => {

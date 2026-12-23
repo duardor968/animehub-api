@@ -3,8 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { Pool } from 'pg';
+import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
-import { PURGE_BATCH, PurgeScheduler } from './purge.scheduler';
+import {
+  DOWNLOAD_JOB_PURGE_BATCH,
+  PURGE_BATCH,
+  PurgeScheduler,
+} from './purge.scheduler';
 
 const testUrl = process.env.TEST_DATABASE_URL;
 const schema = `purge_test_${randomUUID().replaceAll('-', '')}`;
@@ -224,5 +229,59 @@ describe.skipIf(!testUrl)(
       ).toBe(0);
       expect(await prisma.snapshotItem.count()).toBe(items - backlog);
     });
+
+    it('deletes download jobs of the longest series a small batch at a time', async () => {
+      const now = new Date();
+      const episodes = 1_180;
+      const backlog = DOWNLOAD_JOB_PURGE_BATCH + 1;
+      const anime = await prisma.anime.create({
+        data: {
+          sourceId: 'longest',
+          slug: 'anime-longest',
+          title: 'Longest',
+          sourceUrl: 'https://animeav1.com/media/anime-longest',
+          lastSeenAt: now,
+          lastFetchedAt: now,
+          nextRefreshAt: now,
+          episodes: {
+            createMany: {
+              data: Array.from({ length: episodes }, (_, index) => ({
+                sourceId: `longest-${index}`,
+                number: index + 1,
+                sourcePath: `/media/anime-longest/${index + 1}`,
+                lastSeenAt: now,
+              })),
+            },
+          },
+        },
+      });
+      await prisma.downloadJob.createMany({
+        data: Array.from({ length: backlog }, (_, index) => ({
+          animeId: anime.id,
+          accessTokenHash: `longest-${index}`,
+          requestedAudio: 'SUB' as const,
+          packageName: 'longest',
+          totalItems: episodes,
+          expiresAt: new Date(now.getTime() - 7 * HOUR),
+        })),
+      });
+      const items = { job: { animeId: anime.id } };
+      await admin.query(
+        `INSERT INTO "${schema}"."DownloadJobItem" ("id", "jobId", "episodeId", "updatedAt")
+         SELECT gen_random_uuid()::text, j."id", e."id", now()
+         FROM "${schema}"."DownloadJob" j
+         JOIN "${schema}"."Episode" e ON e."animeId" = j."animeId"
+         WHERE j."animeId" = $1`,
+        [anime.id],
+      );
+      expect(await prisma.downloadJobItem.count({ where: items })).toBe(
+        backlog * episodes,
+      );
+
+      const deleteMany = vi.spyOn(prisma.downloadJob, 'deleteMany');
+      expect((await purge.purge(now)).downloadJobs).toBe(backlog);
+      expect(deleteMany).toHaveBeenCalledTimes(2);
+      expect(await prisma.downloadJobItem.count({ where: items })).toBe(0);
+    }, 30_000);
   },
 );

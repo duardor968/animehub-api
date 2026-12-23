@@ -35,6 +35,11 @@ export const REMOTE_REQUEST_RETENTION_MS = 30 * 24 * HOUR_MS;
  */
 export const PURGE_BATCH = 500;
 /**
+ * Fewer download jobs per DELETE: each cascades to one item per episode, up
+ * to about 1,180 in the longest series.
+ */
+export const DOWNLOAD_JOB_PURGE_BATCH = 25;
+/**
  * Batches per table and run; a larger backlog goes on in the next run, so
  * one run never holds a connection for long.
  */
@@ -97,6 +102,7 @@ export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {
       await this.deleteInBatches<Prisma.DownloadJobWhereInput>(
         this.prisma.downloadJob,
         { expiresAt: { lt: before(DOWNLOAD_JOB_RETENTION_MS) } },
+        DOWNLOAD_JOB_PURGE_BATCH,
       );
     const remoteRequests =
       await this.deleteInBatches<Prisma.RemoteRequestWhereInput>(
@@ -117,18 +123,19 @@ export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Deletes the rows matching `where`, up to PURGE_BATCH per statement and
+   * Deletes the rows matching `where`, up to `size` per statement and
    * PURGE_MAX_BATCHES statements. The delete repeats `where` so a row renewed
    * after it was listed stays.
    */
   private async deleteInBatches<Where>(
     model: Purgeable<Where>,
     where: Where,
+    size = PURGE_BATCH,
   ): Promise<number> {
     let deleted = 0;
     for (let batch = 0; batch < PURGE_MAX_BATCHES && !this.stopped; batch++) {
       const ids = (
-        await model.findMany({ where, select: { id: true }, take: PURGE_BATCH })
+        await model.findMany({ where, select: { id: true }, take: size })
       ).map(({ id }) => id);
       if (ids.length === 0) break;
       deleted += (
@@ -136,7 +143,7 @@ export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {
           where: { AND: [where, { id: { in: ids } }] } as Where,
         })
       ).count;
-      if (ids.length < PURGE_BATCH) break;
+      if (ids.length < size) break;
     }
     return deleted;
   }
