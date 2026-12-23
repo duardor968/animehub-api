@@ -39,8 +39,10 @@ export class HomeStore implements OnModuleDestroy {
   ) {
     this.client = new PrismaClient({
       adapter: createPrismaAdapter(config, {
-        // One read and one refresh at a time (both are single-flight).
-        max: 2,
+        // A read beside the refresh's two detail writers, each in its own
+        // transaction: with fewer, a read would queue behind them and fail
+        // past the 500 ms below.
+        max: 3,
         connectionTimeoutMillis: 500,
         query_timeout: 1_500,
         statement_timeout: 1_500,
