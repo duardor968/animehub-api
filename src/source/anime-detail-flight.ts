@@ -16,8 +16,14 @@ export const DETAIL_COOLDOWN_MAX_MS = 6 * 60 * 60_000;
  * that read the stored anime before that fetch stored it.
  */
 export const DETAIL_REUSE_MS = 60_000;
-/** Wait between two fetches of a premiere whose source date stays past. */
+/**
+ * Wait between two fetches of a premiere whose source date is past, during
+ * the first DUE_PREMIERE_WINDOW_MS after that date.
+ */
 export const DUE_PREMIERE_COOLDOWN_MS = 60 * 60_000;
+export const DUE_PREMIERE_WINDOW_MS = 6 * 60 * 60_000;
+/** The same wait from then on: the source left the date behind. */
+export const OVERDUE_PREMIERE_COOLDOWN_MS = 6 * 60 * 60_000;
 /**
  * Detail fetches at once, half of AnimeAv1Service's 16 slots: however many
  * details a slow source holds up, home, schedule, catalog and download links
@@ -29,7 +35,10 @@ const MAX_FAILURES = 10_000;
 const MAX_RECENT = 500;
 const PRUNE_EVERY_MS = 60_000;
 
-/** A due premiere is fetched again only once per DUE_PREMIERE_COOLDOWN_MS. */
+/**
+ * Whether a premiere past its date is fetched again now. DetailRefreshScheduler
+ * asks the database for the same.
+ */
 export function premiereRefreshDue(
   anime: {
     status: string;
@@ -38,13 +47,17 @@ export function premiereRefreshDue(
   },
   now: Date,
 ) {
+  if (anime.status !== 'UPCOMING' && anime.status !== 'PAUSED') return false;
+  if (anime.nextEpisodeAt === null) return false;
+  const overdue = now.getTime() - anime.nextEpisodeAt.getTime();
+  if (overdue < 0) return false;
+  const cooldown =
+    overdue < DUE_PREMIERE_WINDOW_MS
+      ? DUE_PREMIERE_COOLDOWN_MS
+      : OVERDUE_PREMIERE_COOLDOWN_MS;
   return (
-    (anime.status === 'UPCOMING' || anime.status === 'PAUSED') &&
-    anime.nextEpisodeAt !== null &&
-    anime.nextEpisodeAt <= now &&
-    (anime.detailFetchedAt === null ||
-      anime.detailFetchedAt.getTime() <=
-        now.getTime() - DUE_PREMIERE_COOLDOWN_MS)
+    anime.detailFetchedAt === null ||
+    anime.detailFetchedAt.getTime() <= now.getTime() - cooldown
   );
 }
 

@@ -10,6 +10,7 @@ import { vi } from 'vitest';
 import { AnimeModule } from '../anime/anime.module';
 import { AnimeService } from '../anime/anime.service';
 import { HomeModule } from '../home/home.module';
+import { HomeService } from '../home/home.service';
 import { PrismaModule } from '../prisma/prisma.module';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionModule } from '../projection/projection.module';
@@ -78,6 +79,8 @@ describe.skipIf(!testUrl)(
     let asked: string[];
     /** How AnimeAV1 answers a detail; without an entry it never does. */
     let answers: Map<string, () => Response>;
+    /** The episodes AnimeAV1's home lists. */
+    let latestEpisodes: unknown[];
 
     beforeAll(async () => {
       admin = new Pool({ connectionString: testUrl });
@@ -110,12 +113,13 @@ describe.skipIf(!testUrl)(
     beforeEach(async () => {
       asked = [];
       answers = new Map();
+      latestEpisodes = [];
       vi.spyOn(global, 'fetch').mockImplementation((input, init) => {
         const { pathname } = new URL(input as string);
         const slug = /^\/media\/([^/]+)\/__data\.json$/.exec(pathname)?.[1];
         if (!slug) {
           return Promise.resolve(
-            route({ featured: [], latestEpisodes: [], latestMedia: [] }),
+            route({ featured: [], latestEpisodes, latestMedia: [] }),
           );
         }
         asked.push(slug);
@@ -325,6 +329,48 @@ describe.skipIf(!testUrl)(
         meta: { totalRecords: 0 },
       });
       expect(asked).toEqual(['One-Piece', 'one-piece']);
+    }, 20_000);
+
+    it('shows a new episode of an airing series at the next home refresh, though its detail is fresh', async () => {
+      const slug = 'airing';
+      const page = (count: number) => ({
+        id: `src-${slug}`,
+        slug,
+        title: slug,
+        status: 2,
+        episodesCount: count,
+        episodes: Array.from({ length: count }, (_, index) => ({
+          id: `ep-${index + 1}`,
+          number: index + 1,
+        })),
+      });
+      answers.set(slug, () => route({ media: page(3) }));
+      await anime.getAnime(slug);
+      const before = await anime.getAnime(slug);
+      expect(before.data).toMatchObject({ status: 'AIRING', episodeCount: 3 });
+      expect(before.meta.stale).toBe(false);
+      expect(asked).toEqual([slug]);
+
+      // Published after that fetch.
+      await new Promise((done) => setTimeout(done, 5));
+      answers.set(slug, () => route({ media: page(4) }));
+      latestEpisodes = [
+        {
+          id: 'ep-4',
+          number: 4,
+          publishedAt: new Date().toISOString(),
+          media: { id: `src-${slug}`, slug, title: slug },
+        },
+      ];
+      await moduleRef.get(HomeService).refreshIfDue();
+      const [detailed, episodes] = await Promise.all([
+        anime.getAnime(slug),
+        anime.getEpisodes(slug, 1),
+      ]);
+
+      expect(detailed.data.episodeCount).toBe(4);
+      expect(episodes.meta).toMatchObject({ totalRecords: 4, lastNumber: 4 });
+      expect(asked).toEqual([slug, slug]);
     }, 20_000);
   },
 );

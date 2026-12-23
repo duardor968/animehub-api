@@ -39,16 +39,16 @@ export function nextAnimeRefresh(
   now: Date,
   unchangedRefreshes = 0,
 ) {
-  // A paused series' return is due like a premiere.
-  const minutes =
-    status === 'AIRING'
-      ? 15
-      : status === 'UPCOMING' || status === 'PAUSED'
-        ? 6 * 60
-        : status === 'FINISHED'
-          ? Math.min(30 * 2 ** unchangedRefreshes, 180) * 24 * 60
-          : 24 * 60;
-  return new Date(now.getTime() + minutes * 60_000);
+  // An airing series does not wait for this to show a new episode: home and
+  // schedule renew it when one publishes. A paused series' return is due like
+  // a premiere.
+  const hours =
+    status === 'AIRING' || status === 'UPCOMING' || status === 'PAUSED'
+      ? 6
+      : status === 'FINISHED'
+        ? Math.min(30 * 2 ** unchangedRefreshes, 180) * 24
+        : 24;
+  return new Date(now.getTime() + hours * 60 * 60_000);
 }
 
 /** What is compared with a listed summary (see summaryNeedsDetail). */

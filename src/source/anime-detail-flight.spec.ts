@@ -24,6 +24,8 @@ import {
   DETAIL_COOLDOWN_MS,
   DETAIL_REUSE_MS,
   DUE_PREMIERE_COOLDOWN_MS,
+  DUE_PREMIERE_WINDOW_MS,
+  OVERDUE_PREMIERE_COOLDOWN_MS,
   premiereRefreshDue,
 } from './anime-detail-flight';
 import {
@@ -811,7 +813,7 @@ describe('AnimeDetailFlight failure memory and cooldown', () => {
     const now = new Date('2026-12-23T12:00:00.000Z');
     const due = {
       status: 'UPCOMING',
-      nextEpisodeAt: new Date(now.getTime() - 86_400_000),
+      nextEpisodeAt: new Date(now.getTime() - DUE_PREMIERE_WINDOW_MS + 1),
       detailFetchedAt: new Date(now.getTime() - DUE_PREMIERE_COOLDOWN_MS),
     };
     expect(premiereRefreshDue(due, now)).toBe(true);
@@ -827,6 +829,26 @@ describe('AnimeDetailFlight failure memory and cooldown', () => {
     expect(premiereRefreshDue({ ...due, status: 'AIRING' }, now)).toBe(false);
     expect(premiereRefreshDue({ ...due, nextEpisodeAt: null }, now)).toBe(
       false,
+    );
+    expect(
+      premiereRefreshDue(
+        { ...due, nextEpisodeAt: new Date(now.getTime() + 1) },
+        now,
+      ),
+    ).toBe(false);
+
+    // Six hours past its date, the wait is six hours.
+    const overdue = {
+      ...due,
+      nextEpisodeAt: new Date(now.getTime() - DUE_PREMIERE_WINDOW_MS),
+    };
+    expect(premiereRefreshDue(overdue, now)).toBe(false);
+    const waited = new Date(now.getTime() - OVERDUE_PREMIERE_COOLDOWN_MS);
+    expect(
+      premiereRefreshDue({ ...overdue, detailFetchedAt: waited }, now),
+    ).toBe(true);
+    expect(premiereRefreshDue({ ...overdue, detailFetchedAt: null }, now)).toBe(
+      true,
     );
   });
 });

@@ -281,14 +281,14 @@ describe('AnimeService upstream politeness', () => {
       status: 'UPCOMING',
       initialEpisodes: [],
       nextRefreshAt: new Date(Date.now() + 6 * 60 * 60_000),
-      nextEpisodeAt: new Date(Date.now() - 2 * 86_400_000),
+      nextEpisodeAt: new Date(Date.now() - 2 * 60 * 60_000),
       detailFetchedAt: new Date(Date.now() - DUE_PREMIERE_COOLDOWN_MS - 1),
     });
     // The source keeps answering the same past nextDate.
     source.getAnime.mockResolvedValue({
       ...sourceDetail,
       status: 'UPCOMING',
-      nextEpisodeAt: new Date(Date.now() - 2 * 86_400_000),
+      nextEpisodeAt: new Date(Date.now() - 2 * 60 * 60_000),
     });
 
     for (let request = 0; request < 10; request++) {

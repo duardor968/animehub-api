@@ -12,6 +12,11 @@ import { SourceAnimeDetail } from '../source/source.types';
 import { ProjectionService } from './projection.service';
 import { DetailRefreshScheduler } from './detail-refresh.scheduler';
 
+// The scheduler's pauses resolve at once.
+vi.mock('node:timers/promises', () => ({
+  setTimeout: () => Promise.resolve(),
+}));
+
 const testUrl = process.env.TEST_DATABASE_URL;
 const schema = `relations_test_${randomUUID().replaceAll('-', '')}`;
 const detail = (slug: string): SourceAnimeDetail => ({
@@ -133,6 +138,72 @@ describe.skipIf(!testUrl)(
       await worker.refreshDue();
       expect(source.getAnime).toHaveBeenCalledTimes(2);
     }, 15_000);
+
+    it('asks for an airing series 4 times a day however visited, and for an overdue premiere hourly for 6 hours, then every 6', async () => {
+      const HOUR = 60 * 60_000;
+      const start = new Date('2026-12-23T00:00:00.000Z').getTime();
+      vi.useFakeTimers({ toFake: ['Date'], now: start });
+      try {
+        const premiere: SourceAnimeDetail = {
+          ...detail('overdue-premiere'),
+          status: 'UPCOMING',
+          nextEpisodeAt: new Date(start),
+        };
+        const airing: SourceAnimeDetail = {
+          ...detail('visited-airing'),
+          status: 'AIRING',
+        };
+        const asked: Record<string, number[]> = {
+          [premiere.slug]: [],
+          [airing.slug]: [],
+        };
+        const source = {
+          getAnime: (slug: string) => {
+            asked[slug].push((Date.now() - start) / HOUR);
+            return Promise.resolve(slug === airing.slug ? airing : premiere);
+          },
+        };
+        const storing: Promise<unknown>[] = [];
+        const store = {
+          upsertDetail: (entry: SourceAnimeDetail) => {
+            const stored = projection.upsertDetail(entry);
+            storing.push(stored);
+            return stored;
+          },
+          markNotFound: vi.fn(),
+        };
+        const flight = new AnimeDetailFlight(
+          source as unknown as AnimeAv1Service,
+          store as unknown as ProjectionService,
+        );
+        const worker = new DetailRefreshScheduler(
+          new ConfigService({ JOBS_ENABLED: 'false' }),
+          prisma,
+          flight,
+        );
+        const api = new AnimeService(prisma, flight);
+        for (const entry of [premiere, airing])
+          await projection.upsertDetail(entry);
+
+        for (let at = start; at < start + 48 * HOUR; at += HOUR / 12) {
+          vi.setSystemTime(at);
+          await worker.refreshDue();
+          await api.getAnime(airing.slug);
+          await api.getEpisodes(airing.slug, 1);
+          await api.getEpisodes(premiere.slug, 1);
+          await new Promise((done) => setImmediate(done));
+          await Promise.all(storing.splice(0));
+          await new Promise((done) => setImmediate(done));
+        }
+
+        expect(asked[airing.slug]).toEqual([6, 12, 18, 24, 30, 36, 42]);
+        expect(asked[premiere.slug]).toEqual([
+          1, 2, 3, 4, 5, 11, 17, 23, 29, 35, 41, 47,
+        ]);
+      } finally {
+        vi.useRealTimers();
+      }
+    }, 90_000);
 
     it('keeps the last graph and freshness when a replacement fails', async () => {
       const owner = detail('rollback-owner');

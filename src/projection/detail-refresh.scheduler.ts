@@ -10,6 +10,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import {
   AnimeDetailFlight,
   DUE_PREMIERE_COOLDOWN_MS,
+  DUE_PREMIERE_WINDOW_MS,
+  OVERDUE_PREMIERE_COOLDOWN_MS,
 } from '../source/anime-detail-flight';
 
 const INTERVAL_MS = 5 * 60_000;
@@ -72,6 +74,7 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
     try {
       for (;;) {
         const now = new Date();
+        const before = (ms: number) => new Date(now.getTime() - ms);
         // Anime waiting out a failure (shared with every other caller).
         const excluded = [
           ...new Set([...this.detailFlight.coolingDown(), ...processed]),
@@ -83,16 +86,20 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
             OR: [
               { detailFetchedAt: null },
               { status: { not: 'AIRING' }, nextRefreshAt: { lte: now } },
+              // As premiereRefreshDue: just past its date, then overdue.
               {
                 status: { in: ['UPCOMING', 'PAUSED'] },
-                nextEpisodeAt: { lte: now },
-                detailFetchedAt: {
-                  lte: new Date(now.getTime() - DUE_PREMIERE_COOLDOWN_MS),
-                },
+                nextEpisodeAt: { gt: before(DUE_PREMIERE_WINDOW_MS), lte: now },
+                detailFetchedAt: { lte: before(DUE_PREMIERE_COOLDOWN_MS) },
+              },
+              {
+                status: { in: ['UPCOMING', 'PAUSED'] },
+                nextEpisodeAt: { lte: before(DUE_PREMIERE_WINDOW_MS) },
+                detailFetchedAt: { lte: before(OVERDUE_PREMIERE_COOLDOWN_MS) },
               },
               {
                 status: 'AIRING',
-                detailFetchedAt: { lte: new Date(now.getTime() - DAY_MS) },
+                detailFetchedAt: { lte: before(DAY_MS) },
               },
             ],
           },

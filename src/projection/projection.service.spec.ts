@@ -189,11 +189,14 @@ describe('ProjectionService.replaceSnapshot', () => {
 });
 
 describe('nextAnimeRefresh', () => {
-  it('rechecks a paused series as often as an upcoming one', () => {
+  it('rechecks an airing or paused series as often as an upcoming one', () => {
     const now = new Date('2026-10-31T12:00:00.000Z');
     const hours = (status: Parameters<typeof nextAnimeRefresh>[0]) =>
       (nextAnimeRefresh(status, now).getTime() - now.getTime()) / 3_600_000;
     expect(hours('UPCOMING')).toBe(6);
     expect(hours('PAUSED')).toBe(6);
+    expect(hours('AIRING')).toBe(6);
+    expect(hours('FINISHED')).toBe(30 * 24);
+    expect(hours('UNKNOWN')).toBe(24);
   });
 });

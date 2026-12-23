@@ -71,6 +71,14 @@ describe('detail refresh over the whole catalog', () => {
             },
             {
               status: { in: ['UPCOMING', 'PAUSED'] },
+              nextEpisodeAt: {
+                gt: expect.any(Date) as unknown,
+                lte: expect.any(Date) as unknown,
+              },
+              detailFetchedAt: { lte: expect.any(Date) as unknown },
+            },
+            {
+              status: { in: ['UPCOMING', 'PAUSED'] },
               nextEpisodeAt: { lte: expect.any(Date) as unknown },
               detailFetchedAt: { lte: expect.any(Date) as unknown },
             },
@@ -192,7 +200,7 @@ describe('detail refresh over the whole catalog', () => {
           detailFetchedAt?: null | { lte: Date };
           status?: string | { not?: string; in?: string[] };
           nextRefreshAt?: { lte: Date };
-          nextEpisodeAt?: { lte: Date };
+          nextEpisodeAt?: { gt?: Date; lte: Date };
         }>;
       }) => {
         if (where.slug.notIn.includes(row.slug)) return false;
@@ -221,6 +229,8 @@ describe('detail refresh over the whole catalog', () => {
             return (
               clause.status.in.includes(row.status) &&
               row.nextEpisodeAt <= clause.nextEpisodeAt.lte &&
+              (!clause.nextEpisodeAt.gt ||
+                row.nextEpisodeAt > clause.nextEpisodeAt.gt) &&
               row.detailFetchedAt <= clause.detailFetchedAt.lte
             );
           }
