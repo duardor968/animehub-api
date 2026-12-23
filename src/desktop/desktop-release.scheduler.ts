@@ -10,6 +10,7 @@ import { DesktopService } from './desktop.service';
 // Periodic backup reconciliation so missed release webhooks self-heal without
 // hammering GitHub's API.
 export const DESKTOP_RELEASE_SYNC_INTERVAL_MS = 15 * 60_000;
+export const DESKTOP_RELEASE_STARTUP_DELAY_MS = 30_000;
 
 @Injectable()
 export class DesktopReleaseScheduler implements OnModuleInit, OnModuleDestroy {
@@ -31,7 +32,10 @@ export class DesktopReleaseScheduler implements OnModuleInit, OnModuleDestroy {
     ) {
       return;
     }
-    void this.run();
+    this.timer = setTimeout(() => {
+      void this.run();
+    }, DESKTOP_RELEASE_STARTUP_DELAY_MS);
+    this.timer.unref?.();
   }
 
   async onModuleDestroy() {

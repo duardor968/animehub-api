@@ -20,6 +20,10 @@ export type SessionEvent = 'devices' | 'requests';
 // Cloudflare closes a proxied response after 125 s without a byte; Traefik and
 // the clients' own watchdogs need less. A comment every 25 s keeps it open.
 export const HEARTBEAT_MS = 25000;
+// A closed device only needs to override the DB 90 s lastSeenAt fallback window;
+// retaining entries for 5 minutes and capping the set prevents unbounded growth.
+export const GONE_TTL_MS = 5 * 60_000;
+export const GONE_MAX_ENTRIES = 10_000;
 
 type Change =
   | { audience: 'device'; id: string; type: DeviceEvent }
@@ -34,14 +38,21 @@ type Change =
 export class RemoteEvents implements OnModuleDestroy {
   private readonly changes = new Subject<Change>();
   private readonly closing = new Subject<void>();
-  // The PCs with a channel open here, and those whose last one closed here.
+  // The PCs with a channel open here, and those whose last one closed recently.
   private readonly connected = new Map<string, number>();
-  private readonly gone = new Set<string>();
+  private readonly gone = new Map<string, number>();
   private shuttingDown = false;
 
-  /** The PC's channel is open (true), closed (false), or never seen here (null). */
+  /** The PC's channel is open (true), closed recently (false), or unknown (null). */
   presence(id: string): boolean | null {
-    return this.connected.has(id) ? true : this.gone.has(id) ? false : null;
+    if (this.connected.has(id)) return true;
+    const closedAt = this.gone.get(id);
+    if (closedAt === undefined) return null;
+    if (Date.now() - closedAt >= GONE_TTL_MS) {
+      this.gone.delete(id);
+      return null;
+    }
+    return false;
   }
   /** A PC's channel: `changed` runs once it counts as open, and when its last
    *  open channel closes (not on shutdown). */
@@ -63,10 +74,25 @@ export class RemoteEvents implements OnModuleDestroy {
           return;
         }
         this.connected.delete(id);
-        this.gone.add(id);
+        this.recordGone(id);
         if (!this.shuttingDown) changed();
       }),
     );
+  }
+
+  private recordGone(id: string) {
+    const now = Date.now();
+    for (const [entryId, closedAt] of this.gone) {
+      if (now - closedAt < GONE_TTL_MS) break;
+      this.gone.delete(entryId);
+    }
+    this.gone.delete(id);
+    this.gone.set(id, now);
+    while (this.gone.size > GONE_MAX_ENTRIES) {
+      const oldest = this.gone.keys().next().value;
+      if (oldest === undefined) break;
+      this.gone.delete(oldest);
+    }
   }
 
   device(id: string, ...types: DeviceEvent[]) {

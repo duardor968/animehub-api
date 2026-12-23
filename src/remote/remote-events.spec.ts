@@ -6,7 +6,12 @@ import { EMPTY, ignoreElements, interval, tap } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configureApp } from '../configure-app';
 import { createFastifyAdapter } from '../fastify-adapter';
-import { HEARTBEAT_MS, RemoteEvents } from './remote-events';
+import {
+  GONE_MAX_ENTRIES,
+  GONE_TTL_MS,
+  HEARTBEAT_MS,
+  RemoteEvents,
+} from './remote-events';
 import { RemoteController } from './remote.controller';
 import { RemoteService } from './remote.service';
 
@@ -62,6 +67,33 @@ describe('RemoteEvents', () => {
     vi.advanceTimersByTime(HEARTBEAT_MS * 2);
     expect(completed).toBe(true);
     expect(ticks).toBe(1);
+  });
+  it('expires disconnected devices from gone after GONE_TTL_MS and bounds gone size at GONE_MAX_ENTRIES', () => {
+    vi.useFakeTimers();
+    const events = new RemoteEvents();
+    const changed = vi.fn();
+
+    const sub = events.deviceStream('pc-ttl', EMPTY, changed).subscribe();
+    sub.unsubscribe();
+    expect(events.presence('pc-ttl')).toBe(false);
+
+    vi.advanceTimersByTime(GONE_TTL_MS - 1);
+    expect(events.presence('pc-ttl')).toBe(false);
+
+    vi.advanceTimersByTime(1);
+    expect(events.presence('pc-ttl')).toBeNull();
+
+    // Exceeding GONE_MAX_ENTRIES evicts the oldest disconnected device IDs.
+    for (let i = 0; i < GONE_MAX_ENTRIES + 5; i += 1) {
+      events
+        .deviceStream(`pc-${i}`, EMPTY, () => undefined)
+        .subscribe()
+        .unsubscribe();
+    }
+    expect(events.presence('pc-0')).toBeNull();
+    expect(events.presence('pc-4')).toBeNull();
+    expect(events.presence('pc-5')).toBe(false);
+    expect(events.presence(`pc-${GONE_MAX_ENTRIES + 4}`)).toBe(false);
   });
 });
 

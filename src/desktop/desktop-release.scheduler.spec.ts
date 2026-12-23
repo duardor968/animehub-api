@@ -2,6 +2,7 @@ import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DESKTOP_RELEASE_STARTUP_DELAY_MS,
   DESKTOP_RELEASE_SYNC_INTERVAL_MS,
   DesktopReleaseScheduler,
 } from './desktop-release.scheduler';
@@ -31,7 +32,7 @@ describe('DesktopReleaseScheduler', () => {
     expect(syncLatestRelease).not.toHaveBeenCalled();
   });
 
-  it('reconciles every 15 minutes and survives GitHub outages without throwing', async () => {
+  it('staggers startup, reconciles every 15 minutes, and survives GitHub outages without throwing', async () => {
     vi.useFakeTimers();
     const warn = vi
       .spyOn(Logger.prototype, 'warn')
@@ -47,7 +48,9 @@ describe('DesktopReleaseScheduler', () => {
 
     scheduler.onModuleInit();
     await Promise.resolve();
-    await Promise.resolve();
+    expect(syncLatestRelease).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(DESKTOP_RELEASE_STARTUP_DELAY_MS);
     expect(syncLatestRelease).toHaveBeenCalledTimes(1);
     expect(warn).toHaveBeenCalledTimes(1);
 

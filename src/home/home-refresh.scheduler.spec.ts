@@ -1,6 +1,9 @@
 import { ConfigService } from '@nestjs/config';
 import { vi } from 'vitest';
-import { HomeRefreshScheduler } from './home-refresh.scheduler';
+import {
+  HOME_STARTUP_DELAY_MS,
+  HomeRefreshScheduler,
+} from './home-refresh.scheduler';
 import { HomeService } from './home.service';
 import {
   HOME_FULL_REFRESH_INTERVAL_MS,
@@ -11,7 +14,7 @@ import {
 describe('HomeRefreshScheduler', () => {
   afterEach(() => vi.useRealTimers());
 
-  it('checks due copies at boot and retries independently of page visits', async () => {
+  it('staggers startup check and retries independently of page visits', async () => {
     vi.useFakeTimers();
     const config = {
       get: vi.fn(() => 'true'),
@@ -25,6 +28,9 @@ describe('HomeRefreshScheduler', () => {
 
     scheduler.onModuleInit();
     await Promise.resolve();
+    expect(refreshIfDue).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(HOME_STARTUP_DELAY_MS);
     expect(refreshIfDue).toHaveBeenCalledTimes(1);
 
     await vi.advanceTimersByTimeAsync(HOME_RETRY_INTERVAL_MS);

@@ -3,6 +3,8 @@ import { ConfigService } from '@nestjs/config';
 import { HomeService } from './home.service';
 import { HOME_RETRY_INTERVAL_MS } from './home-policy';
 
+export const HOME_STARTUP_DELAY_MS = 5_000;
+
 @Injectable()
 export class HomeRefreshScheduler implements OnModuleInit, OnModuleDestroy {
   private timer?: NodeJS.Timeout;
@@ -13,7 +15,10 @@ export class HomeRefreshScheduler implements OnModuleInit, OnModuleDestroy {
   ) {}
   onModuleInit() {
     if (this.config.get<string>('JOBS_ENABLED', 'true') === 'false') return;
-    void this.run();
+    this.timer = setTimeout(() => {
+      void this.run();
+    }, HOME_STARTUP_DELAY_MS);
+    this.timer.unref?.();
   }
   onModuleDestroy() {
     this.stopped = true;
