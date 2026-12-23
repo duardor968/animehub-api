@@ -102,11 +102,15 @@ const deviceEvents = vi.fn((auth?: string) => {
   if (auth !== `Bearer ${'a'.repeat(43)}`) throw new UnauthorizedException();
   return Promise.resolve(events.stream('device', 'pc'));
 });
+const sessionEvents = vi.fn((auth?: string) => {
+  if (auth !== `Bearer ${'a'.repeat(43)}`) throw new UnauthorizedException();
+  return Promise.resolve(events.stream('session', 'browser'));
+});
 @Module({
   imports: [ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: true })],
   controllers: [RemoteController],
   providers: [
-    { provide: RemoteService, useValue: { deviceEvents } },
+    { provide: RemoteService, useValue: { deviceEvents, sessionEvents } },
     { provide: RemoteEvents, useValue: events },
   ],
 })
@@ -160,4 +164,47 @@ describe('Remote live channel over HTTP', () => {
       await app.close().catch(() => undefined);
     }
   });
+
+  it.each(['remote/events', 'remote/devices/me/events'])(
+    'streams %s uncompressed, with a heartbeat every 25 s, to a client that accepts br and gzip',
+    async (path) => {
+      const app = await NestFactory.create<NestFastifyApplication>(
+        StreamTestModule,
+        createFastifyAdapter(),
+        { logger: false },
+      );
+      await configureApp(app);
+      await app.listen(0, '127.0.0.1');
+      // Only the heartbeat's interval is faked; sockets keep real time.
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+      try {
+        const response = await fetch(`${await app.getUrl()}/api/v1/${path}`, {
+          headers: {
+            authorization: `Bearer ${'a'.repeat(43)}`,
+            'accept-encoding': 'br, gzip',
+          },
+        });
+        expect(response.status).toBe(200);
+        expect(response.headers.get('content-type')).toBe('text/event-stream');
+        expect(response.headers.get('content-encoding')).toBeNull();
+        const reader = response.body!.getReader();
+        const decoder = new TextDecoder();
+        let text = '';
+        for (let beat = 1; beat <= 2; beat += 1) {
+          vi.advanceTimersByTime(HEARTBEAT_MS - 1);
+          vi.advanceTimersByTime(1);
+          while ((text.match(/^:/gm) ?? []).length < beat) {
+            const { value, done } = await reader.read();
+            if (done) throw new Error('stream ended before a heartbeat');
+            text += decoder.decode(value);
+          }
+        }
+        expect(text.match(/^:/gm)).toHaveLength(2);
+        void reader.cancel();
+      } finally {
+        vi.useRealTimers();
+        await app.close();
+      }
+    },
+  );
 });

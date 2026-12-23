@@ -2,6 +2,7 @@ import { Body, Controller, Get, Logger, Module, Post } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
 import { NestFastifyApplication, RouteConfig } from '@nestjs/platform-fastify';
+import { PUBLIC_CACHE_CONTROL } from './common/http-cache';
 import { API_CACHE_CONTROL } from './common/no-store.interceptor';
 import { RETRY_AFTER_SECONDS } from './common/problem-details.filter';
 import { configureApp } from './configure-app';
@@ -21,10 +22,7 @@ import {
   AnimeAv1NotFoundError,
   AnimeAv1UnavailableError,
 } from './source/animeav1.service';
-import {
-  SITEMAP_CACHE_CONTROL,
-  SitemapController,
-} from './sitemap/sitemap.controller';
+import { SitemapController } from './sitemap/sitemap.controller';
 import { SitemapService } from './sitemap/sitemap.service';
 
 @Controller('probe')
@@ -210,7 +208,7 @@ describe('HTTP error mapping through Nest + Fastify', () => {
     });
 
     expect(sitemap.statusCode).toBe(200);
-    expect(sitemap.headers['cache-control']).toBe(SITEMAP_CACHE_CONTROL);
+    expect(sitemap.headers['cache-control']).toBe(PUBLIC_CACHE_CONTROL.sitemap);
     expect(sitemap.json()).toEqual({
       data: [{ slug: 'one-piece', updatedAt: '2026-10-01T00:00:00.000Z' }],
     });

@@ -2,10 +2,13 @@ import { ConfigService } from '@nestjs/config';
 import { HttpException, ValidationPipe } from '@nestjs/common';
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { DocumentBuilder, OpenAPIObject, SwaggerModule } from '@nestjs/swagger';
+import compress from '@fastify/compress';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
+import { registerHttpCache } from './common/http-cache';
 import { NoStoreInterceptor } from './common/no-store.interceptor';
 import { ProblemDetailsFilter } from './common/problem-details.filter';
+import { isHealthCheck } from './fastify-adapter';
 
 export async function configureApp(app: NestFastifyApplication) {
   const config = app.get(ConfigService);
@@ -36,10 +39,15 @@ export async function configureApp(app: NestFastifyApplication) {
     }),
   );
   app.useGlobalFilters(new ProblemDetailsFilter());
-  // Dynamic projections and capability-protected download jobs must never be
-  // retained by a browser, reverse proxy or shared cache. Freshness is governed
-  // exclusively by the API's durable snapshots.
+  // Capability-protected and mutable routes must never be retained by a
+  // browser, reverse proxy or shared cache: no-store is the default, and only
+  // the public GET routes listed in PUBLIC_ROUTES replace it (registerHttpCache).
   app.useGlobalInterceptors(new NoStoreInterceptor());
+  registerHttpCache(app.getHttpAdapter().getInstance());
+  // JSON above 1 KB leaves compressed. Server-sent events are written to the
+  // raw response and text/event-stream is not compressible for the plugin, so
+  // their heartbeats are never buffered.
+  await app.register(compress, { encodings: ['br', 'gzip'], threshold: 1024 });
   await app.register(helmet as never, {
     contentSecurityPolicy: false,
     crossOriginResourcePolicy: { policy: 'same-site' },
@@ -47,6 +55,9 @@ export async function configureApp(app: NestFastifyApplication) {
   await app.register(rateLimit, {
     max: Number(config.get<string | number>('RATE_LIMIT_MAX', 120)),
     timeWindow: '1 minute',
+    // The container health check must never spend, nor be refused by, a
+    // client's quota.
+    allowList: (request) => isHealthCheck(request),
     // The plugin's default is a plain Error carrying statusCode 429, which the
     // Nest Fastify adapter does not map: it reached ProblemDetailsFilter as an
     // unknown error and went out as 500. Throw an HttpException instead; the
@@ -75,7 +86,7 @@ export function createOpenApiDocument(
   const openApiConfig = new DocumentBuilder()
     .setTitle('AnimeHub API')
     .setDescription(
-      'Contrato público REST compartido por AnimeHub Web y Desktop.',
+      'Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; el resto de rutas responde no-store.',
     )
     .setVersion('1.0.0')
     .addServer('https://animehub-api.duardo.dev', 'Producción')

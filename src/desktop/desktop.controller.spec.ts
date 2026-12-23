@@ -12,6 +12,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { PUBLIC_CACHE_CONTROL } from '../common/http-cache';
 import { API_CACHE_CONTROL } from '../common/no-store.interceptor';
 import { RETRY_AFTER_SECONDS } from '../common/problem-details.filter';
 import { configureApp } from '../configure-app';
@@ -146,14 +147,17 @@ describe('DesktopController HTTP boundary', () => {
     );
   });
 
-  it('serves GET /api/v1/desktop/releases/latest with default stable channel and no-store header', async () => {
+  it('serves GET /api/v1/desktop/releases/latest with default stable channel and public cache header', async () => {
     const response = await app.inject({
       method: 'GET',
       url: '/api/v1/desktop/releases/latest',
     });
 
     expect(response.statusCode).toBe(200);
-    expect(response.headers['cache-control']).toBe(API_CACHE_CONTROL);
+    expect(response.headers['cache-control']).toBe(
+      PUBLIC_CACHE_CONTROL.desktopRelease,
+    );
+    expect(response.headers.etag).toMatch(/^W\/"/);
     expect(response.json()).toEqual({
       data: {
         version: '0.5.0',

@@ -1,4 +1,5 @@
 import { FastifyAdapter } from '@nestjs/platform-fastify';
+import { LogController } from 'fastify';
 
 // Source slugs are full romanized titles and can exceed Fastify's 100-character
 // default. Keep a finite bound, shared by runtime, OpenAPI generation and tests.
@@ -34,10 +35,24 @@ export function parseTrustProxy(
     .filter(Boolean);
 }
 
+const HEALTH_ROUTE_PREFIX = '/api/v1/health/';
+
+/**
+ * A request matched to a health route. The container polls one every 30 s:
+ * it is kept out of the access log and of the rate limit. Matched by route,
+ * not by raw URL, so no other path can pass for one.
+ */
+export function isHealthCheck(request: {
+  routeOptions?: { url?: string };
+}): boolean {
+  return request.routeOptions?.url?.startsWith(HEALTH_ROUTE_PREFIX) === true;
+}
+
 export function createFastifyAdapter(logging = false): FastifyAdapter {
   return new FastifyAdapter({
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH },
+    logController: new LogController({ disableRequestLogging: isHealthCheck }),
     logger: logging
       ? {
           level: process.env.LOG_LEVEL ?? 'info',

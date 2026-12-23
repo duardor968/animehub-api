@@ -1,13 +1,13 @@
-import { Controller, Get, Res } from '@nestjs/common';
-import type { FastifyReply } from 'fastify';
+import { Controller, Get } from '@nestjs/common';
 import { ApiOkResponse, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { SitemapAnimeResponseDto } from '../common/contracts';
+import { PUBLIC_CACHE_CONTROL } from '../common/http-cache';
 import { ApiProblemResponses } from '../common/openapi-problem-responses';
 import { SITEMAP_MAX_ANIME, SitemapService } from './sitemap.service';
 
-// Public, slow-moving data: let the web's sitemap route and any CDN reuse it
-// for an hour instead of the API-wide no-store policy.
-export const SITEMAP_CACHE_CONTROL = 'public, max-age=3600';
+// Public, slow-moving data: the web's sitemap route and the CDN reuse it for an
+// hour (see PUBLIC_ROUTES).
+const SITEMAP_CACHE_CONTROL = PUBLIC_CACHE_CONTROL.sitemap;
 
 @ApiTags('sitemap')
 @Controller('sitemap')
@@ -29,9 +29,7 @@ export class SitemapController {
     },
   })
   @ApiProblemResponses(429, 500)
-  getAnime(@Res({ passthrough: true }) reply: FastifyReply) {
-    // Runs after NoStoreInterceptor, so this overrides its default.
-    reply.header('Cache-Control', SITEMAP_CACHE_CONTROL);
+  getAnime() {
     return this.sitemapService.getAnime();
   }
 }
