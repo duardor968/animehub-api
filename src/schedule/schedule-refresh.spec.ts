@@ -456,13 +456,88 @@ describe('schedule detail refresh politeness', () => {
 describe('ScheduleRefreshScheduler startup stagger', () => {
   afterEach(() => vi.useRealTimers());
 
-  it('staggers startup before running periodic schedule refreshes', async () => {
+  /** A process starting with this stored schedule. */
+  function boot(stored: () => Promise<{ nextRefreshAt: Date } | null>) {
     vi.useFakeTimers();
     const refresh = vi.fn(() => Promise.resolve());
     const scheduler = new ScheduleRefreshScheduler(
       new ConfigService({ JOBS_ENABLED: 'true' }),
       { refresh } as unknown as ScheduleService,
+      { snapshot: { findUnique: stored } } as unknown as PrismaService,
     );
+    return { refresh, scheduler };
+  }
+  const expiresIn = (ms: number) => {
+    const nextRefreshAt = new Date(Date.now() + ms);
+    return () => Promise.resolve({ nextRefreshAt });
+  };
+
+  it('asks the source at startup only once the stored schedule expires', async () => {
+    vi.useFakeTimers();
+    // Expires 100 s after the startup delay.
+    const { refresh, scheduler } = boot(
+      expiresIn(SCHEDULE_STARTUP_DELAY_MS + 100_000),
+    );
+    scheduler.onModuleInit();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_STARTUP_DELAY_MS + 99_999);
+    expect(refresh).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(SCHEDULE_REFRESH_INTERVAL_MS);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    scheduler.onModuleDestroy();
+  });
+
+  it('asks nothing across restarts inside the life of the stored schedule', async () => {
+    vi.useFakeTimers();
+    const stored = expiresIn(15 * 60_000);
+    for (let restart = 0; restart < 5; restart++) {
+      const { refresh, scheduler } = boot(stored);
+      scheduler.onModuleInit();
+      await vi.advanceTimersByTimeAsync(SCHEDULE_STARTUP_DELAY_MS + 60_000);
+      scheduler.onModuleDestroy();
+      await vi.advanceTimersByTimeAsync(SCHEDULE_REFRESH_INTERVAL_MS / 4);
+      expect(refresh).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps its normal cadence after a fresh start, and refreshes at once an expired schedule', async () => {
+    const fresh = boot(expiresIn(24 * 60 * 60_000));
+    fresh.scheduler.onModuleInit();
+    await vi.advanceTimersByTimeAsync(
+      SCHEDULE_STARTUP_DELAY_MS + SCHEDULE_REFRESH_INTERVAL_MS,
+    );
+    expect(fresh.refresh).toHaveBeenCalledTimes(1);
+    fresh.scheduler.onModuleDestroy();
+
+    const expired = boot(expiresIn(-1));
+    expired.scheduler.onModuleInit();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_STARTUP_DELAY_MS);
+    expect(expired.refresh).toHaveBeenCalledTimes(1);
+    expired.scheduler.onModuleDestroy();
+  });
+
+  it('waits for the next interval when the stored schedule cannot be read, and stops while reading it', async () => {
+    const down = boot(() => Promise.reject(new Error('database down')));
+    down.scheduler.onModuleInit();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_STARTUP_DELAY_MS);
+    expect(down.refresh).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_REFRESH_INTERVAL_MS);
+    expect(down.refresh).toHaveBeenCalledTimes(1);
+    down.scheduler.onModuleDestroy();
+
+    let answer!: (stored: null) => void;
+    const slow = boot(() => new Promise<null>((resolve) => (answer = resolve)));
+    slow.scheduler.onModuleInit();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_STARTUP_DELAY_MS);
+    slow.scheduler.onModuleDestroy();
+    answer(null);
+    await vi.advanceTimersByTimeAsync(SCHEDULE_REFRESH_INTERVAL_MS);
+    expect(slow.refresh).not.toHaveBeenCalled();
+  });
+
+  it('staggers startup before running periodic schedule refreshes', async () => {
+    const { refresh, scheduler } = boot(() => Promise.resolve(null));
 
     scheduler.onModuleInit();
     expect(refresh).not.toHaveBeenCalled();
