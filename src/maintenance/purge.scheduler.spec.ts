@@ -5,7 +5,7 @@ import {
   DOWNLOAD_JOB_PURGE_BATCH,
   DOWNLOAD_JOB_RETENTION_MS,
   PURGE_BATCH,
-  PURGE_MAX_BATCHES,
+  PURGE_MAX_ROWS,
   PurgeScheduler,
   REMOTE_REQUEST_RETENTION_MS,
   SEARCH_RETENTION_MS,
@@ -116,14 +116,19 @@ describe('PurgeScheduler', () => {
     ]);
   });
 
-  it('stops a run at its batch cap and resumes in the next one', async () => {
-    const backlog = PURGE_MAX_BATCHES * PURGE_BATCH + 1;
-    const { prisma, scheduler } = harness('true', false, backlog);
-    expect((await scheduler.purge()).snapshots).toBe(
-      PURGE_MAX_BATCHES * PURGE_BATCH,
-    );
-    expect(prisma.snapshot.deleteMany).toHaveBeenCalledTimes(PURGE_MAX_BATCHES);
-    expect((await scheduler.purge()).snapshots).toBe(1);
+  it('stops a run at its row cap, whatever the batch, and resumes in the next one', async () => {
+    const { scheduler } = harness('true', false, PURGE_MAX_ROWS + 1);
+    const capped = {
+      snapshots: PURGE_MAX_ROWS,
+      downloadJobs: PURGE_MAX_ROWS,
+      remoteRequests: PURGE_MAX_ROWS,
+    };
+    expect(await scheduler.purge()).toEqual(capped);
+    expect(await scheduler.purge()).toEqual({
+      snapshots: 1,
+      downloadJobs: 1,
+      remoteRequests: 1,
+    });
   });
 
   it('runs 5 minutes after start and then every 6 hours, also after a failure', async () => {

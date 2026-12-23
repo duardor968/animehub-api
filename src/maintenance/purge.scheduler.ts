@@ -39,11 +39,8 @@ export const PURGE_BATCH = 500;
  * to about 1,180 in the longest series.
  */
 export const DOWNLOAD_JOB_PURGE_BATCH = 25;
-/**
- * Batches per table and run; a larger backlog goes on in the next run, so
- * one run never holds a connection for long.
- */
-export const PURGE_MAX_BATCHES = 20;
+/** Rows per table and run; a larger backlog goes on in the next run. */
+export const PURGE_MAX_ROWS = 10_000;
 /** Answered requests, listed so the purge reads the (status, createdAt) index. */
 const ANSWERED_REQUESTS = Object.values(RemoteRequestStatus).filter(
   (status) => status !== RemoteRequestStatus.pending,
@@ -123,9 +120,9 @@ export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Deletes the rows matching `where`, up to `size` per statement and
-   * PURGE_MAX_BATCHES statements. The delete repeats `where` so a row renewed
-   * after it was listed stays.
+   * Deletes the rows matching `where`, `size` per statement and up to
+   * PURGE_MAX_ROWS. The delete repeats `where` so a row renewed after it was
+   * listed stays.
    */
   private async deleteInBatches<Where>(
     model: Purgeable<Where>,
@@ -133,7 +130,7 @@ export class PurgeScheduler implements OnModuleInit, OnModuleDestroy {
     size = PURGE_BATCH,
   ): Promise<number> {
     let deleted = 0;
-    for (let batch = 0; batch < PURGE_MAX_BATCHES && !this.stopped; batch++) {
+    for (let seen = 0; seen < PURGE_MAX_ROWS && !this.stopped; seen += size) {
       const ids = (
         await model.findMany({ where, select: { id: true }, take: size })
       ).map(({ id }) => id);
