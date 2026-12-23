@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
+import { Logger } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 import { vi } from 'vitest';
 import { JobQueue } from './job-queue';
 
@@ -48,5 +49,42 @@ describe.skipIf(!testUrl)('job queue PostgreSQL integration', () => {
     const sent = Date.now();
     await boss.send('notify-test', {});
     expect((await started) - sent).toBeLessThan(2_000);
+  }, 20_000);
+
+  it('logs why LISTEN failed and still runs jobs by polling', async () => {
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockReturnValue(undefined);
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const query = Client.prototype.query as (...args: unknown[]) => unknown;
+    const listen = vi
+      .spyOn(Client.prototype, 'query')
+      .mockImplementation(function (this: Client, ...args: unknown[]) {
+        return String(args[0]).startsWith('LISTEN')
+          ? Promise.reject(new Error('cannot execute LISTEN'))
+          : query.apply(this, args);
+      });
+    const url = new URL(testUrl!);
+    url.searchParams.set('schema', schema);
+    const polling = new JobQueue(
+      new ConfigService({ DATABASE_URL: url.toString() }),
+    );
+    try {
+      const boss = (await polling.open('poll-test', 'standard', {
+        notify: true,
+      }))!;
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        'Failed to start LISTEN/NOTIFY listener. Continuing with polling only. cannot execute LISTEN',
+      );
+      const ran = new Promise<void>((done) => {
+        void boss.work('poll-test', { pollingIntervalSeconds: 1 }, () => {
+          done();
+          return Promise.resolve();
+        });
+      });
+      await boss.send('poll-test', {});
+      await ran;
+    } finally {
+      listen.mockRestore();
+      await polling.onModuleDestroy();
+    }
   }, 20_000);
 });

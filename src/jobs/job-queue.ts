@@ -52,6 +52,12 @@ export class JobQueue implements OnModuleDestroy {
       useListenNotify: true,
     });
     boss.on('error', (error) => this.logger.error(error.message));
+    // Among others, a LISTEN that failed at start: jobs then wait for a poll.
+    // Only the cause is taken from data, which can carry a query's values.
+    boss.on('warning', ({ message, data }) => {
+      const { error } = data as { error?: string };
+      this.logger.warn(error ? `${message} ${error}` : message);
+    });
     await boss.start();
     return boss;
   }
