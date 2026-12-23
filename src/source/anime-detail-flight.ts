@@ -27,7 +27,8 @@ export class AnimeDetailFlight {
       return Promise.reject(abortError(signal));
     }
 
-    let flight = this.inFlight.get(slug);
+    const key = slug.trim().toLowerCase();
+    let flight = this.inFlight.get(key);
     if (!flight) {
       const controller = signal ? new AbortController() : null;
       const entry: ActiveFlight = {
@@ -38,17 +39,17 @@ export class AnimeDetailFlight {
       };
       const promise = (
         controller
-          ? this.source.getAnime(slug, controller.signal)
-          : this.source.getAnime(slug)
+          ? this.source.getAnime(key, controller.signal)
+          : this.source.getAnime(key)
       ).finally(() => {
-        if (this.inFlight.get(slug) === entry) {
-          this.inFlight.delete(slug);
+        if (this.inFlight.get(key) === entry) {
+          this.inFlight.delete(key);
         }
       });
       // Prevent unhandled rejections if all callers abort before settlement.
       void promise.catch(() => undefined);
       entry.promise = promise;
-      this.inFlight.set(slug, entry);
+      this.inFlight.set(key, entry);
       flight = entry;
     } else if (!signal) {
       flight.hasUnboundedWaiter = true;
@@ -79,8 +80,8 @@ export class AnimeDetailFlight {
           !activeFlight.hasUnboundedWaiter &&
           activeFlight.controller
         ) {
-          if (this.inFlight.get(slug) === activeFlight) {
-            this.inFlight.delete(slug);
+          if (this.inFlight.get(key) === activeFlight) {
+            this.inFlight.delete(key);
           }
           activeFlight.controller.abort(signal.reason);
         }

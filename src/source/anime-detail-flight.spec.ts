@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AnimeModule } from '../anime/anime.module';
 import { AnimeService } from '../anime/anime.service';
 import { CatalogModule } from '../catalog/catalog.module';
+import { CatalogPassScheduler } from '../catalog/catalog-pass.scheduler';
 import { CatalogService } from '../catalog/catalog.service';
 import { HomeModule } from '../home/home.module';
 import { HomeService } from '../home/home.service';
@@ -290,7 +291,30 @@ describe('AnimeDetailFlight shared single-flight', () => {
     expect(source.getAnime).not.toHaveBeenCalled();
   });
 
-  it('wires one shared AnimeDetailFlight singleton across all five NestJS services', async () => {
+  it('normalizes the single-flight key so One-Piece and one-piece share one upstream call', async () => {
+    let resolveSource!: (detail: SourceAnimeDetail) => void;
+    const source = {
+      getAnime: vi.fn(
+        () =>
+          new Promise<SourceAnimeDetail>((resolve) => {
+            resolveSource = resolve;
+          }),
+      ),
+    };
+    const flight = new AnimeDetailFlight(source as unknown as AnimeAv1Service);
+
+    const p1 = flight.get('One-Piece');
+    const p2 = flight.get(' one-piece ');
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    expect(source.getAnime).toHaveBeenCalledWith('one-piece');
+
+    const detail = sampleDetail('one-piece');
+    resolveSource(detail);
+    await expect(Promise.all([p1, p2])).resolves.toEqual([detail, detail]);
+  });
+
+  it('wires one shared AnimeDetailFlight singleton across all six NestJS callers', async () => {
     const mockPrisma = {};
     const mockHomeStore = {
       read: vi.fn().mockResolvedValue([]),
@@ -331,6 +355,7 @@ describe('AnimeDetailFlight shared single-flight', () => {
         moduleRef.get(HomeService),
         moduleRef.get(ScheduleService),
         moduleRef.get(CatalogService),
+        moduleRef.get(CatalogPassScheduler),
       ];
       for (const service of services) {
         expect(
@@ -338,6 +363,10 @@ describe('AnimeDetailFlight shared single-flight', () => {
             .detailFlight,
         ).toBe(flight);
       }
+      const homeService = moduleRef.get<{ projection?: ProjectionService }>(
+        HomeService,
+      );
+      expect(homeService.projection).toBe(moduleRef.get(ProjectionService));
     } finally {
       await moduleRef.close();
     }

@@ -3,6 +3,7 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
@@ -11,6 +12,7 @@ import { SnapshotKind } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { bySlug, ProjectionService } from '../projection/projection.service';
 import { isCatalogCapped } from '../source/animeav1.constants';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
@@ -25,6 +27,7 @@ const RETRY_MS = 60 * 60_000;
 const CHECK_INTERVAL_MS = 10 * 60_000;
 /** Pause after every source request: one at a time, never back to back. */
 export const SOURCE_GAP_MS = 1_000;
+export const CATALOG_PASS_STARTUP_DELAY_MS = 25_000;
 
 /**
  * The year ranges that together list the whole source catalog, each under
@@ -56,11 +59,18 @@ export class CatalogPassScheduler implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly source: AnimeAv1Service,
     private readonly projection: ProjectionService,
+    @Optional()
+    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
+      source,
+    ),
   ) {}
 
   onModuleInit() {
-    if (this.config.get<string>('JOBS_ENABLED', 'true') !== 'false')
+    if (this.config.get<string>('JOBS_ENABLED', 'true') === 'false') return;
+    this.timer = setTimeout(() => {
       void this.run();
+    }, CATALOG_PASS_STARTUP_DELAY_MS);
+    this.timer.unref?.();
   }
 
   async onModuleDestroy() {
@@ -166,7 +176,7 @@ export class CatalogPassScheduler implements OnModuleInit, OnModuleDestroy {
         requests++;
         try {
           await this.projection.upsertDetail(
-            await this.source.getAnime(slug, signal),
+            await this.detailFlight.get(slug, signal),
           );
         } catch (error) {
           signal.throwIfAborted();

@@ -2,12 +2,17 @@ import { ConfigService } from '@nestjs/config';
 import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
 } from '../source/animeav1.service';
 import type { SourceCatalog } from '../source/source.types';
-import { CatalogPassScheduler, yearRanges } from './catalog-pass.scheduler';
+import {
+  CATALOG_PASS_STARTUP_DELAY_MS,
+  CatalogPassScheduler,
+  yearRanges,
+} from './catalog-pass.scheduler';
 import { CATALOG_PASS_KEY } from './catalog.service';
 
 // The pauses resolve at once; each is recorded.
@@ -182,5 +187,45 @@ describe('catalog pass', () => {
 
     expect(h.source.getCatalog).not.toHaveBeenCalled();
     expect(h.prisma.homeRefreshLease.updateMany).toHaveBeenCalledOnce();
+  });
+
+  it('staggers startup and routes unlisted checks through shared AnimeDetailFlight', async () => {
+    vi.useFakeTimers();
+    try {
+      const acquire = vi.fn().mockResolvedValue({ count: 0 });
+      const prisma = {
+        homeRefreshLease: {
+          createMany: vi.fn().mockResolvedValue({ count: 0 }),
+          updateMany: acquire,
+        },
+        anime: { findMany: vi.fn().mockResolvedValue([]) },
+        category: { upsert: vi.fn() },
+        genre: { upsert: vi.fn() },
+      };
+      const source = { getCatalog: vi.fn(), getAnime: vi.fn() };
+      const flight = new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+      );
+      const scheduler = new CatalogPassScheduler(
+        new ConfigService({ JOBS_ENABLED: 'true' }),
+        prisma as unknown as PrismaService,
+        source as unknown as AnimeAv1Service,
+        {} as ProjectionService,
+        flight,
+      );
+
+      scheduler.onModuleInit();
+      expect(acquire).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(CATALOG_PASS_STARTUP_DELAY_MS - 1);
+      expect(acquire).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(acquire).toHaveBeenCalledTimes(1);
+
+      await scheduler.onModuleDestroy();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
