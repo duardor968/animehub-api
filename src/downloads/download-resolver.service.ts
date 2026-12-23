@@ -111,7 +111,7 @@ export class DownloadResolverService {
       uniqueNumbers.map((number) =>
         this.resolveEpisode(
           anime.id,
-          slug,
+          anime.slug,
           number,
           request.audio,
           request.providers,

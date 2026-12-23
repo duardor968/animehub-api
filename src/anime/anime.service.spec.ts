@@ -565,12 +565,17 @@ describe('AnimeService stale-while-revalidate and lightweight ensureAnime', () =
 
     const result = await service.ensureAnime('airing-show');
 
-    expect(result).toEqual({ id: 'db-anime', title: 'Airing Show' });
+    expect(result).toEqual({
+      id: 'db-anime',
+      slug: 'airing-show',
+      title: 'Airing Show',
+    });
     expect(prisma.anime.findUnique).toHaveBeenCalledTimes(1);
     expect(prisma.anime.findUnique).toHaveBeenCalledWith({
       where: { slug: 'airing-show' },
       select: {
         id: true,
+        slug: true,
         title: true,
         availability: true,
         detailFetchedAt: true,
@@ -586,7 +591,11 @@ describe('AnimeService stale-while-revalidate and lightweight ensureAnime', () =
     cold.source.getAnime.mockResolvedValue(sourceDetail);
 
     const first = await cold.service.ensureAnime('airing-show');
-    expect(first).toEqual({ id: 'db-anime', title: 'Airing Show' });
+    expect(first).toEqual({
+      id: 'db-anime',
+      slug: 'airing-show',
+      title: 'Airing Show',
+    });
     expect(cold.source.getAnime).toHaveBeenCalledTimes(1);
     expect(cold.prisma.anime.findUniqueOrThrow).not.toHaveBeenCalled();
 
@@ -602,7 +611,11 @@ describe('AnimeService stale-while-revalidate and lightweight ensureAnime', () =
     );
 
     const second = await stale.service.ensureAnime('airing-show');
-    expect(second).toEqual({ id: 'db-anime', title: 'Airing Show' });
+    expect(second).toEqual({
+      id: 'db-anime',
+      slug: 'airing-show',
+      title: 'Airing Show',
+    });
     expect(stale.source.getAnime).toHaveBeenCalledTimes(1);
     expect(stale.prisma.anime.findUnique).toHaveBeenCalledTimes(1);
     expect(stale.prisma.anime.findUniqueOrThrow).not.toHaveBeenCalled();

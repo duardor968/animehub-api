@@ -240,7 +240,10 @@ export class DownloadJobsService implements OnModuleInit {
     idempotency: { keyHash: string; fingerprint: string },
   ): Promise<DownloadJobReceiptResponseDto | null> {
     const job = await this.prisma.downloadJob.findFirst({
-      where: { idempotencyKeyHash: idempotency.keyHash, anime: { slug } },
+      where: {
+        idempotencyKeyHash: idempotency.keyHash,
+        anime: { slug: { equals: slug, mode: 'insensitive' } },
+      },
       select: {
         id: true,
         expiresAt: true,

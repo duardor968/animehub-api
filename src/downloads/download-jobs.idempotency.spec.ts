@@ -147,7 +147,11 @@ function harness(numbers = [1, 2, 3]) {
   };
   const animeService = {
     ensureAnime: vi.fn(() =>
-      Promise.resolve({ id: 'anime-1', title: 'One Piece' }),
+      Promise.resolve({
+        id: 'anime-1',
+        slug: 'one-piece',
+        title: 'One Piece',
+      }),
     ),
   };
   const service = new DownloadJobsService(

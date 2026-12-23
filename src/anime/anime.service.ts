@@ -39,6 +39,7 @@ const detailInclude = {
 
 const ensureSelect = {
   id: true,
+  slug: true,
   title: true,
   availability: true,
   detailFetchedAt: true,
@@ -176,7 +177,9 @@ export class AnimeService implements OnModuleDestroy {
     };
   }
 
-  async ensureAnime(requested: string): Promise<{ id: string; title: string }> {
+  async ensureAnime(
+    requested: string,
+  ): Promise<{ id: string; slug: string; title: string }> {
     const deadline = sourceDeadline();
     const find = (slug: string) =>
       this.prisma.anime.findUnique({ where: { slug }, select: ensureSelect });
@@ -198,7 +201,7 @@ export class AnimeService implements OnModuleDestroy {
         'Anime is no longer available at the source.',
       );
     }
-    return { id: anime.id, title: anime.title };
+    return { id: anime.id, slug: anime.slug, title: anime.title };
   }
 
   /**
