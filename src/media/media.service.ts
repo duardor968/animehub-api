@@ -29,14 +29,13 @@ const MAX_SOURCE_BYTES = 2 * 1024 * 1024;
 const MAX_SOURCE_PIXELS = 4096 * 4096;
 const FETCH_TIMEOUT_MS = 15_000;
 export const RETRY_FAILED_AFTER_MS = 24 * 60 * 60_000;
-// Source 404/410 assets (e.g. missing backdrops) rarely appear later; retry
-// every 60 days instead of daily to stop churning thousands of missing rows.
+// Images the source does not have (e.g. missing backdrops) rarely appear later;
+// retry every 60 days instead of daily to stop churning thousands of rows.
 export const RETRY_MISSING_AFTER_MS = 60 * 24 * 60 * 60_000;
-// What says the image does not exist. A 403 does not: a CDN or firewall block
-// is temporary, so it keeps the source URL and is retried with the failures.
-const MISSING_STATUSES = [404, 410];
-// The source refusing us: retried at the next daily check, not by the queue.
-const REFUSED_STATUSES = [403, 429];
+// What says the image does not exist. AnimeAV1's CDN answers a plain 403 for
+// one it does not have (checked live 2026-12-23), as a bucket that may not be
+// listed does; see isRefusal for the 403 that is a block.
+const MISSING_STATUSES = [403, 404, 410];
 // As long as the source itself lets its images be cached.
 const REVALIDATE_AFTER_MS = 365 * 24 * 60 * 60_000;
 // Sized above the ~70k READY MediaAsset rows in production (~12-15 MB RAM).
@@ -56,8 +55,16 @@ const SETTINGS = [
 /** A failure that retrying cannot fix: no such image, or not a usable one. */
 class UnusableSourceError extends Error {}
 class MissingSourceError extends UnusableSourceError {}
-/** The source refused us: no queue retries, the daily check asks again. */
+/** The source refused us: no queue retries, asked again a day later. */
 class RefusedSourceError extends Error {}
+
+/**
+ * The source refusing us, which says nothing about the image: rate limiting,
+ * or a Cloudflare challenge, which carries `cf-mitigated`.
+ */
+function isRefusal(response: Response) {
+  return response.status === 429 || response.headers.has('cf-mitigated');
+}
 
 function isSourceImage(value: unknown): value is string {
   return typeof value === 'string' && SOURCE_IMAGE.test(value);
@@ -138,14 +145,15 @@ export class ReadyMediaCache {
   }
 }
 
+const RECHECK_AFTER_MS: Record<MediaAssetStatus, number> = {
+  [MediaAssetStatus.READY]: REVALIDATE_AFTER_MS,
+  [MediaAssetStatus.MISSING]: RETRY_MISSING_AFTER_MS,
+  [MediaAssetStatus.FAILED]: RETRY_FAILED_AFTER_MS,
+};
+
 function isDue(asset: MediaAssetLookup | undefined, now: number) {
   if (!asset) return true;
-  const age = now - asset.checkedAt.getTime();
-  if (asset.status === MediaAssetStatus.READY) return age > REVALIDATE_AFTER_MS;
-  if (asset.status === MediaAssetStatus.MISSING) {
-    return age > RETRY_MISSING_AFTER_MS;
-  }
-  return age > RETRY_FAILED_AFTER_MS;
+  return now - asset.checkedAt.getTime() > RECHECK_AFTER_MS[asset.status];
 }
 
 /**
@@ -325,10 +333,9 @@ export class MediaService implements OnModuleInit {
       if (!response.ok) {
         await response.body?.cancel();
         const message = `Source answered ${response.status}`;
+        if (isRefusal(response)) throw new RefusedSourceError(message);
         if (MISSING_STATUSES.includes(response.status))
           throw new MissingSourceError(message);
-        if (REFUSED_STATUSES.includes(response.status))
-          throw new RefusedSourceError(message);
         throw new Error(message);
       }
       const input = await readBody(response, MAX_SOURCE_BYTES);
@@ -384,6 +391,11 @@ export class MediaService implements OnModuleInit {
         checkedAt,
       });
     } catch (error) {
+      this.logger.warn(`Image ${sourceUrl} not converted: ${String(error)}`);
+      if (error instanceof RefusedSourceError) {
+        await this.postpone(sourceUrl, asset, checkedAt);
+        return;
+      }
       const status =
         error instanceof MissingSourceError
           ? MediaAssetStatus.MISSING
@@ -411,14 +423,30 @@ export class MediaService implements OnModuleInit {
       } else {
         this.syncReadyCache(sourceUrl, asset, checkedAt);
       }
-      this.logger.warn(`Image ${sourceUrl} not converted: ${String(error)}`);
       // Anything else is transient: pg-boss retries it with backoff.
-      if (
-        !(error instanceof UnusableSourceError) &&
-        !(error instanceof RefusedSourceError)
-      )
-        throw error;
+      if (!(error instanceof UnusableSourceError)) throw error;
     }
+  }
+
+  /**
+   * Keeps what is known of an image, due again in RETRY_FAILED_AFTER_MS
+   * whatever its status's own interval. One never checked is a failure.
+   */
+  private async postpone(
+    sourceUrl: string,
+    asset: MediaAsset | null,
+    now: Date,
+  ) {
+    const status = asset?.status ?? MediaAssetStatus.FAILED;
+    const checkedAt = new Date(
+      now.getTime() - RECHECK_AFTER_MS[status] + RETRY_FAILED_AFTER_MS,
+    );
+    await this.prisma.mediaAsset.upsert({
+      where: { sourceUrl },
+      create: { sourceUrl, status },
+      update: { status, checkedAt },
+    });
+    this.readyCache.delete(sourceUrl);
   }
 
   private syncReadyCache(

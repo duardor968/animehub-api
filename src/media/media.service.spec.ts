@@ -419,14 +419,101 @@ describe('MediaService.convert', () => {
     });
   });
 
-  it.each([403, 429])(
-    'keeps the source image of a %i refusal and retries it at the daily check, not by the queue',
+  // What AnimeAV1's CDN answers for an image it does not have is a plain 403.
+  it.each([403, 404, 410])(
+    'hides an image the source answers a plain %i for, and asks again only after the missing TTL',
     async (status) => {
+      const h = harness();
+      await h.service.onModuleInit();
+      vi.spyOn(global, 'fetch').mockResolvedValue(
+        new Response(null, { status, headers: { server: 'cloudflare' } }),
+      );
+
+      await expect(
+        h.service.convert(`${CDN}/backdrops/42.jpg`),
+      ).resolves.toBeUndefined();
+
+      expect(lastUpsert(h)).toMatchObject({
+        create: { status: MediaAssetStatus.MISSING },
+        update: { status: MediaAssetStatus.MISSING },
+      });
+      const body = await h.service.localize(response());
+      expect(body.data[0].anime.backdropUrl).toBeNull();
+      await vi.waitFor(() => expect(h.boss.insert).toHaveBeenCalledOnce());
+      expect(
+        (
+          h.boss.insert.mock.calls[0] as [string, { singletonKey: string }[]]
+        )[1].map((job) => job.singletonKey),
+      ).not.toContain(`${CDN}/backdrops/42.jpg`);
+    },
+  );
+
+  it.each([
+    [MediaAssetStatus.READY, 'v1', [640]],
+    [MediaAssetStatus.MISSING, null, []],
+    [MediaAssetStatus.FAILED, null, []],
+  ])(
+    'keeps a %s image as it is through a refusal, due again a day later',
+    async (status, version, widths) => {
+      const h = harness();
+      await h.service.onModuleInit();
+      const url = `${CDN}/backdrops/42.jpg`;
+      const row = {
+        sourceUrl: url,
+        status,
+        version,
+        widths,
+        etag: null,
+        checkedAt: new Date(0),
+      };
+      h.prisma.mediaAsset.findUnique.mockResolvedValue(row);
+      h.prisma.mediaAsset.findMany.mockResolvedValue([row]);
+      const before = (await h.service.localize(response())).data[0].anime;
+      vi.spyOn(global, 'fetch').mockResolvedValue(
+        new Response(null, {
+          status: 403,
+          headers: { 'cf-mitigated': 'challenge' },
+        }),
+      );
+
+      await h.service.convert(url);
+
+      const { update } = lastUpsert(h) as {
+        update: { status: string; checkedAt: Date };
+      };
+      expect(update.status).toBe(status);
+      h.prisma.mediaAsset.findMany.mockResolvedValue([{ ...row, ...update }]);
+      const queued = async (after: number) => {
+        vi.setSystemTime(Date.now() + after);
+        h.boss.insert.mockClear();
+        const { anime } = (await h.service.localize(response())).data[0];
+        expect(anime.backdropUrl).toBe(before.backdropUrl);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        return (
+          h.boss.insert.mock.calls[0] as [string, { singletonKey: string }[]]
+        )[1].some((job) => job.singletonKey === url);
+      };
+      vi.useFakeTimers({ toFake: ['Date'] });
+      try {
+        expect(await queued(RETRY_FAILED_AFTER_MS - 60_000)).toBe(false);
+        expect(await queued(120_000)).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([
+    [403, { 'cf-mitigated': 'challenge' }],
+    [429, {}],
+  ])(
+    'keeps the source image of a %i refusal and retries it at the daily check, not by the queue',
+    async (status, headers) => {
       const h = harness();
       await h.service.onModuleInit();
       const fetchMock = vi
         .spyOn(global, 'fetch')
-        .mockResolvedValueOnce(new Response(null, { status }));
+        .mockResolvedValueOnce(new Response(null, { status, headers }));
 
       // Not thrown: pg-boss would retry a refusal within minutes.
       await expect(
@@ -475,24 +562,27 @@ describe('MediaService.convert', () => {
     },
   );
 
-  it('keeps serving a ready copy the source no longer has', async () => {
-    const h = harness();
-    h.prisma.mediaAsset.findUnique.mockResolvedValue({
-      sourceUrl: `${CDN}/covers/42.jpg`,
-      status: MediaAssetStatus.READY,
-      etag: '"abc"',
-    });
-    const fetchMock = vi
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(new Response(null, { status: 404 }));
+  it.each([403, 404])(
+    'keeps serving a ready copy the source no longer has (%i)',
+    async (status) => {
+      const h = harness();
+      h.prisma.mediaAsset.findUnique.mockResolvedValue({
+        sourceUrl: `${CDN}/covers/42.jpg`,
+        status: MediaAssetStatus.READY,
+        etag: '"abc"',
+      });
+      const fetchMock = vi
+        .spyOn(global, 'fetch')
+        .mockResolvedValue(new Response(null, { status }));
 
-    await h.service.convert(`${CDN}/covers/42.jpg`);
+      await h.service.convert(`${CDN}/covers/42.jpg`);
 
-    expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
-      'if-none-match': '"abc"',
-    });
-    expect(lastUpsert(h).update).not.toHaveProperty('status');
-  });
+      expect(fetchMock.mock.calls[0]?.[1]?.headers).toMatchObject({
+        'if-none-match': '"abc"',
+      });
+      expect(lastUpsert(h).update).not.toHaveProperty('status');
+    },
+  );
 
   it('refuses anything but a source image', async () => {
     const h = harness();
