@@ -35,6 +35,10 @@ describe('generated OpenAPI contract', () => {
     expect(queryNames('/api/v1/anime/{slug}/episodes')).toEqual(['page']);
   });
 
+  it('documents the opt-in compact form of the anime detail', () => {
+    expect(queryNames('/api/v1/anime/{slug}')).toEqual(['incomingRelations']);
+  });
+
   it('publishes production/local servers and an opaque job capability', () => {
     expect(document.servers).toEqual(
       expect.arrayContaining([
@@ -160,7 +164,10 @@ describe('generated OpenAPI contract', () => {
   });
 
   it('documents the desktop releases control plane endpoints and schemas', () => {
-    expect(queryNames('/api/v1/desktop/releases/latest')).toEqual(['channel']);
+    expect(queryNames('/api/v1/desktop/releases/latest')).toEqual([
+      'channel',
+      'manifests',
+    ]);
     expect(
       document.paths['/api/v1/desktop/releases/latest']?.get?.responses?.[200],
     ).toMatchObject({

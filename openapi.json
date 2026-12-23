@@ -15,6 +15,17 @@
               "enum": ["stable"],
               "default": "stable"
             }
+          },
+          {
+            "name": "manifests",
+            "required": false,
+            "in": "query",
+            "description": "Manifiestos de actualización que incluye la respuesta; los demás llegan a null. win64 o linuxX64 para el cliente de esa plataforma y none cuando no se actualiza nada (la Web): el manifiesto firmado es casi todo el peso de la respuesta.",
+            "schema": {
+              "type": "string",
+              "enum": ["all", "win64", "linuxX64", "none"],
+              "default": "all"
+            }
           }
         ],
         "responses": {
@@ -1251,6 +1262,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "incomingRelations",
+            "required": false,
+            "in": "query",
+            "description": "unreciprocated omite de incomingRelations las aristas cuyo anime ya figura en relations (la otra mitad de una relación recíproca) y su kind; all las devuelve todas.",
+            "schema": {
+              "type": "string",
+              "enum": ["all", "unreciprocated"],
+              "default": "all"
+            }
           }
         ],
         "responses": {
@@ -1260,6 +1282,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AnimeResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "La solicitud no supera la validación.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
                 }
               }
             }
@@ -2026,14 +2058,14 @@
     },
     "/api/v1/sitemap/anime": {
       "get": {
-        "description": "Todos los anime que conoce la API y siguen disponibles en la fuente, ordenados por slug (máximo 50.000). Respuesta cacheable: Cache-Control \"public, max-age=3600\".",
+        "description": "Todos los anime que conoce la API y siguen disponibles en la fuente, ordenados por slug (máximo 50.000). Respuesta cacheable: Cache-Control \"public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400\".",
         "operationId": "SitemapController_getAnime",
         "parameters": [],
         "responses": {
           "200": {
             "headers": {
               "Cache-Control": {
-                "description": "public, max-age=3600",
+                "description": "public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400",
                 "schema": {
                   "type": "string"
                 }
@@ -2085,7 +2117,7 @@
   },
   "info": {
     "title": "AnimeHub API",
-    "description": "Contrato público REST compartido por AnimeHub Web y Desktop.",
+    "description": "Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; el resto de rutas responde no-store.",
     "version": "1.0.0",
     "contact": {}
   },
