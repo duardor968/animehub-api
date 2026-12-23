@@ -1,7 +1,6 @@
 import {
   Injectable,
   Logger,
-  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -58,6 +57,11 @@ const SEARCH_TTL_MINUTES = 30;
 const TAXONOMY_TTL_MS = SEARCH_TTL_MINUTES * 60_000;
 export const CATALOG_DETAIL_CONCURRENCY = 4;
 /**
+ * The longest one search refresh spends on detailing its results; those
+ * still queued keep their listed summary (a started fetch still completes).
+ */
+export const CATALOG_DETAIL_BUDGET_MS = 20_000;
+/**
  * A search page stored longer ago than this is renewed before answering,
  * within the request's deadline: a quiet query would otherwise hand its next
  * visitor a page from days ago. Younger stale pages are served while they
@@ -101,10 +105,7 @@ export class CatalogService {
     private readonly prisma: PrismaService,
     private readonly projection: ProjectionService,
     private readonly source: AnimeAv1Service,
-    @Optional()
-    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
-      source,
-    ),
+    private readonly detailFlight: AnimeDetailFlight,
   ) {
     const schema =
       databaseSchema(config.getOrThrow<string>('DATABASE_URL')) ?? 'public';
@@ -265,20 +266,32 @@ export class CatalogService {
         source.results.map((entry) => entry.id),
       );
       const detailLimit = pLimit(CATALOG_DETAIL_CONCURRENCY);
+      const budget = new AbortController();
+      const timer = setTimeout(
+        () =>
+          budget.abort(
+            new DOMException('Catalog detail budget', 'TimeoutError'),
+          ),
+        CATALOG_DETAIL_BUDGET_MS,
+      );
+      timer.unref?.();
       const anime = await Promise.all(
         source.results.map(async (entry) => {
           if (!summaryNeedsDetail(entry, stored.get(entry.id))) {
             return this.projection.upsertAnime(entry);
           }
-          let detail;
+          // The flight stores the detail; a failure, a cooldown or the spent
+          // budget leaves the listed summary.
           try {
-            detail = await detailLimit(() => this.detailFlight.get(entry.slug));
+            const { anime } = await detailLimit(() =>
+              this.detailFlight.getStored(entry.slug, budget.signal),
+            );
+            return anime;
           } catch {
             return this.projection.upsertAnime(entry);
           }
-          return this.projection.upsertDetail(detail);
         }),
-      );
+      ).finally(() => clearTimeout(timer));
       await this.projection.replaceSnapshot(
         key,
         SnapshotKind.CATALOG,

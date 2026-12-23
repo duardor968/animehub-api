@@ -4,14 +4,30 @@ import { SnapshotKind } from '../generated/prisma/enums';
 import { HomeStore } from '../home/home-store';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
-import { AnimeAv1Service } from '../source/animeav1.service';
+import {
+  AnimeDetailFlight,
+  DETAIL_COOLDOWN_MS,
+} from '../source/anime-detail-flight';
+import {
+  AnimeAv1NotFoundError,
+  AnimeAv1Service,
+  AnimeAv1UnavailableError,
+} from '../source/animeav1.service';
 import { SOURCE_WAIT_MS } from '../source/source-wait';
 import {
   SCHEDULE_REFRESH_INTERVAL_MS,
   SCHEDULE_STARTUP_DELAY_MS,
   ScheduleRefreshScheduler,
 } from './schedule-refresh.scheduler';
-import { ScheduleService } from './schedule.service';
+import {
+  SCHEDULE_DETAIL_BUDGET_MS,
+  SCHEDULE_SOURCE_GAP_MS,
+  ScheduleService,
+} from './schedule.service';
+
+// The pauses between detail requests resolve at once; each is recorded.
+const pause = vi.hoisted(() => vi.fn(() => Promise.resolve()));
+vi.mock('node:timers/promises', () => ({ setTimeout: pause }));
 
 const now = new Date('2026-09-28T20:00:00Z');
 const hoursAgo = (hours: number) => new Date(now.getTime() - hours * 3_600_000);
@@ -118,6 +134,7 @@ function harness() {
       Object.assign(animeRecords.get(a.id)!, a, { detailFetchedAt: now });
       return Promise.resolve();
     }),
+    markNotFound: vi.fn(() => Promise.resolve()),
     replaceSnapshot: vi.fn(
       (
         _key: string,
@@ -135,13 +152,18 @@ function harness() {
       },
     ),
   };
+  const flight = new AnimeDetailFlight(
+    source as unknown as AnimeAv1Service,
+    projection as unknown as ProjectionService,
+  );
   const service = new ScheduleService(
     prisma as unknown as PrismaService,
     projection as unknown as ProjectionService,
     source as unknown as AnimeAv1Service,
     homeStore as unknown as HomeStore,
+    flight,
   );
-  return { service, source, homeStore, projection, snapshot, add };
+  return { service, source, homeStore, projection, snapshot, add, flight };
 }
 
 describe('schedule season rollover and finale publication', () => {
@@ -309,12 +331,125 @@ describe('schedule season rollover and finale publication', () => {
     await h.service.refresh();
 
     expect(h.source.getAnime).toHaveBeenCalledTimes(1);
-    expect(h.source.getAnime).toHaveBeenCalledWith('fresh-airing');
+    // Always under AnimeDetailFlight's own signal: one retry policy for all.
+    expect(h.source.getAnime).toHaveBeenCalledWith(
+      'fresh-airing',
+      expect.any(AbortSignal),
+    );
     expect(h.projection.upsertDetail).toHaveBeenCalledTimes(1);
 
     // Subsequent refresh sees detailFetchedAt >= publishedAt and makes 0 calls.
     await h.service.refresh();
     expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('schedule detail refresh politeness', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    pause.mockClear();
+  });
+  afterEach(() => vi.useRealTimers());
+
+  const failing = (h: ReturnType<typeof harness>) => {
+    const broken = h.add('broken', 12, hoursAgo(0.5));
+    broken.anime.detailFetchedAt = hoursAgo(24 * 7);
+    h.source.getSchedule.mockResolvedValue([
+      { anime: broken.anime, episode: broken.episode },
+    ]);
+    // The same work is also in Home's recent episodes (finale check).
+    h.homeStore.read.mockResolvedValue([
+      { kind: SnapshotKind.HOME_RECENT_EPISODES, items: [broken] },
+    ]);
+    return broken;
+  };
+  const cycles = async (h: ReturnType<typeof harness>, count: number) => {
+    for (let cycle = 0; cycle < count; cycle++) {
+      await h.service.refresh();
+      vi.advanceTimersByTime(SCHEDULE_REFRESH_INTERVAL_MS);
+    }
+  };
+
+  it('fetches a failing work once per cooldown, not once per cycle and loop', async () => {
+    const h = harness();
+    failing(h);
+    h.source.getAnime.mockRejectedValue(
+      new AnimeAv1UnavailableError('Source status 500'),
+    );
+
+    // Five cycles (20 minutes) inside the first 30-minute cooldown.
+    await cycles(h, 5);
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(h.projection.replaceSnapshot).toHaveBeenCalledTimes(5);
+
+    // After the cooldown one more attempt, then the wait doubles.
+    vi.setSystemTime(new Date(now.getTime() + DETAIL_COOLDOWN_MS));
+    await cycles(h, 1);
+    expect(h.source.getAnime).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(
+      new Date(now.getTime() + DETAIL_COOLDOWN_MS + DETAIL_COOLDOWN_MS),
+    );
+    await cycles(h, 1);
+    expect(h.source.getAnime).toHaveBeenCalledTimes(2);
+  });
+
+  it('marks a 404 not found once and does not ask again every cycle', async () => {
+    const h = harness();
+    failing(h);
+    h.source.getAnime.mockRejectedValue(
+      new AnimeAv1NotFoundError('/media/broken'),
+    );
+
+    await cycles(h, 5);
+
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(h.projection.markNotFound).toHaveBeenCalledTimes(1);
+    expect(h.projection.markNotFound).toHaveBeenCalledWith('broken');
+  });
+
+  it('stops detail refreshes at its budget, pauses between them and still publishes the snapshot', async () => {
+    const h = harness();
+    const works = Array.from({ length: 5 }, (_, index) => {
+      const work = h.add(`new-${index}`, 12, hoursAgo(0.5));
+      work.anime.detailFetchedAt = hoursAgo(24);
+      return work;
+    });
+    h.source.getSchedule.mockResolvedValue(
+      works.map(({ anime, episode }) => ({ anime, episode })),
+    );
+    // The first answers, the second never does.
+    h.source.getAnime
+      .mockResolvedValueOnce({ ...works[0].anime, status: 'AIRING' })
+      .mockImplementation(() => new Promise(() => {}));
+
+    const refreshing = h.service.refresh();
+    await vi.advanceTimersByTimeAsync(SCHEDULE_DETAIL_BUDGET_MS);
+    await refreshing;
+
+    expect(h.source.getAnime).toHaveBeenCalledTimes(2);
+    expect(pause).toHaveBeenCalledWith(
+      SCHEDULE_SOURCE_GAP_MS,
+      undefined,
+      expect.anything(),
+    );
+    expect(h.projection.replaceSnapshot).toHaveBeenCalledTimes(1);
+    expect(h.snapshot.items.map((item) => item.animeId).sort()).toEqual(
+      works.map((work) => work.animeId).sort(),
+    );
+  });
+
+  it('skips a work cooling down after another caller failed it', async () => {
+    const h = harness();
+    failing(h);
+    h.source.getAnime.mockRejectedValue(new Error('offline'));
+    // DetailRefreshScheduler, Home or a request failed it first.
+    await expect(h.flight.get('broken')).rejects.toThrow('offline');
+
+    await cycles(h, 3);
+
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(pause).not.toHaveBeenCalled();
   });
 });
 

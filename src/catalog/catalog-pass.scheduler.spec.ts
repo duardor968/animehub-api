@@ -90,6 +90,10 @@ function harness(
     prisma as unknown as PrismaService,
     source as unknown as AnimeAv1Service,
     projection as unknown as ProjectionService,
+    new AnimeDetailFlight(
+      source as unknown as AnimeAv1Service,
+      projection as unknown as ProjectionService,
+    ),
   );
   const run = () => scheduler.runDue();
   const nextAttemptIn = () => {
@@ -205,6 +209,7 @@ describe('catalog pass', () => {
       const source = { getCatalog: vi.fn(), getAnime: vi.fn() };
       const flight = new AnimeDetailFlight(
         source as unknown as AnimeAv1Service,
+        {} as ProjectionService,
       );
       const scheduler = new CatalogPassScheduler(
         new ConfigService({ JOBS_ENABLED: 'true' }),

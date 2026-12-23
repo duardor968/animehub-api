@@ -2,7 +2,6 @@ import {
   Injectable,
   Logger,
   OnModuleDestroy,
-  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -13,10 +12,7 @@ import {
   serializeEpisode,
   serializeFeatured,
 } from '../common/serializers';
-import {
-  ProjectionService,
-  summaryNeedsDetail,
-} from '../projection/projection.service';
+import { summaryNeedsDetail } from '../projection/projection.service';
 import type { SourceHome } from '../source/source.types';
 import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
@@ -46,12 +42,7 @@ export class HomeService implements OnModuleDestroy {
   constructor(
     private readonly store: HomeStore,
     private readonly source: AnimeAv1Service,
-    @Optional()
-    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
-      source,
-    ),
-    @Optional()
-    private readonly projection?: ProjectionService,
+    private readonly detailFlight: AnimeDetailFlight,
   ) {}
 
   onModuleDestroy() {
@@ -304,7 +295,7 @@ export class HomeService implements OnModuleDestroy {
   }
 
   private async refreshNewlyPublished(home: SourceHome, signal: AbortSignal) {
-    if (!this.projection || home.recentEpisodes.length === 0) return;
+    if (home.recentEpisodes.length === 0) return;
     const now = new Date();
     const publishedByAnime = new Map<
       string,
@@ -325,25 +316,23 @@ export class HomeService implements OnModuleDestroy {
     } catch {
       return;
     }
-    const slugs = [...publishedByAnime.entries()]
+    const due = [...publishedByAnime.entries()]
       .filter(([sourceId, { publishedAt }]) => {
         const known = stored.get(sourceId);
         return !known?.detailFetchedAt || known.detailFetchedAt < publishedAt;
       })
-      .map(([, { slug }]) => slug);
-    if (slugs.length === 0) return;
+      .map(([, entry]) => entry);
+    if (due.length === 0) return;
     let index = 0;
     await Promise.allSettled(
-      Array.from({ length: Math.min(2, slugs.length) }, async () => {
-        while (index < slugs.length && !signal.aborted) {
-          const slug = slugs[index++];
-          try {
-            const detail = await this.detailFlight.get(slug, signal);
-            signal.throwIfAborted();
-            await this.projection!.upsertDetail(detail);
-          } catch {
-            /* Best-effort event-driven refresh; never fails home publication. */
-          }
+      Array.from({ length: Math.min(2, due.length) }, async () => {
+        while (index < due.length && !signal.aborted) {
+          const { slug, publishedAt } = due[index++];
+          // The flight stores the detail and keeps failures in cooldown. A
+          // fetch this job's deadline cuts off still completes and stores.
+          await this.detailFlight
+            .get(slug, signal, publishedAt)
+            .catch(() => undefined);
         }
       }),
     );

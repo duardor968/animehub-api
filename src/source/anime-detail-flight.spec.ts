@@ -16,8 +16,20 @@ import { ProjectionModule } from '../projection/projection.module';
 import { ProjectionService } from '../projection/projection.service';
 import { ScheduleModule } from '../schedule/schedule.module';
 import { ScheduleService } from '../schedule/schedule.service';
-import { AnimeDetailFlight } from './anime-detail-flight';
-import { AnimeAv1Service } from './animeav1.service';
+import {
+  AnimeDetailCooldownError,
+  AnimeDetailFlight,
+  DETAIL_COOLDOWN_MAX_MS,
+  DETAIL_COOLDOWN_MS,
+  DETAIL_REUSE_MS,
+  DUE_PREMIERE_COOLDOWN_MS,
+  premiereRefreshDue,
+} from './anime-detail-flight';
+import {
+  AnimeAv1NotFoundError,
+  AnimeAv1Service,
+  AnimeAv1UnavailableError,
+} from './animeav1.service';
 import { SourceModule } from './source.module';
 import type { SourceAnimeDetail } from './source.types';
 
@@ -49,6 +61,18 @@ function sampleDetail(slug: string): SourceAnimeDetail {
   };
 }
 
+function createFlight(source: { getAnime: unknown }) {
+  const projection = {
+    upsertDetail: vi.fn(() => Promise.resolve({ id: 'db-row' })),
+    markNotFound: vi.fn(() => Promise.resolve()),
+  };
+  const flight = new AnimeDetailFlight(
+    source as unknown as AnimeAv1Service,
+    projection as unknown as ProjectionService,
+  );
+  return { flight, projection };
+}
+
 describe('AnimeDetailFlight shared single-flight', () => {
   it('shares one upstream source.getAnime call across concurrent callers from two different services', async () => {
     let resolveSource!: (detail: SourceAnimeDetail) => void;
@@ -61,8 +85,6 @@ describe('AnimeDetailFlight shared single-flight', () => {
       ),
       getCatalog: vi.fn(),
     };
-    const flight = new AnimeDetailFlight(source as unknown as AnimeAv1Service);
-
     let stored = false;
     const animeRow = {
       id: 'db-1',
@@ -107,18 +129,18 @@ describe('AnimeDetailFlight shared single-flight', () => {
       }),
       markNotFound: vi.fn(),
     };
+    const flight = new AnimeDetailFlight(
+      source as unknown as AnimeAv1Service,
+      projection as unknown as ProjectionService,
+    );
 
     const animeService = new AnimeService(
       prisma as unknown as PrismaService,
-      projection as unknown as ProjectionService,
-      source as unknown as AnimeAv1Service,
       flight,
     );
     const scheduler = new DetailRefreshScheduler(
       new ConfigService({ JOBS_ENABLED: 'false' }),
       prisma as unknown as PrismaService,
-      source as unknown as AnimeAv1Service,
-      projection as unknown as ProjectionService,
       flight,
     );
 
@@ -157,7 +179,6 @@ describe('AnimeDetailFlight shared single-flight', () => {
         years: [1990, 2026],
       }),
     };
-    const flight = new AnimeDetailFlight(source as unknown as AnimeAv1Service);
     const snapshot = {
       items: [{ anime: { ...detail, sourceId: detail.id } }],
       fetchedAt: new Date(),
@@ -201,6 +222,10 @@ describe('AnimeDetailFlight shared single-flight', () => {
       replaceSnapshot: vi.fn().mockResolvedValue({}),
       markNotFound: vi.fn(),
     };
+    const flight = new AnimeDetailFlight(
+      source as unknown as AnimeAv1Service,
+      projection as unknown as ProjectionService,
+    );
 
     const catalogService = new CatalogService(
       new ConfigService({ DATABASE_URL: 'postgresql://user@localhost/db' }),
@@ -211,8 +236,6 @@ describe('AnimeDetailFlight shared single-flight', () => {
     );
     const animeService = new AnimeService(
       prisma as unknown as PrismaService,
-      projection as unknown as ProjectionService,
-      source as unknown as AnimeAv1Service,
       flight,
     );
 
@@ -234,7 +257,7 @@ describe('AnimeDetailFlight shared single-flight', () => {
     expect(ensured).toEqual({ id: 'db-shared', title: detail.title });
   });
 
-  it('detaches an aborted caller without cancelling other waiters, and aborts upstream once all callers abort', async () => {
+  it('detaches an aborted caller without cancelling other waiters, and stores a fetch every caller left for the next one', async () => {
     let capturedSignal: AbortSignal | undefined;
     let resolveSource!: (detail: SourceAnimeDetail) => void;
     const source = {
@@ -250,7 +273,7 @@ describe('AnimeDetailFlight shared single-flight', () => {
         });
       }),
     };
-    const flight = new AnimeDetailFlight(source as unknown as AnimeAv1Service);
+    const { flight, projection } = createFlight(source);
 
     const c1 = new AbortController();
     const c2 = new AbortController();
@@ -266,22 +289,33 @@ describe('AnimeDetailFlight shared single-flight', () => {
     await expect(p2).resolves.toEqual(detail);
     expect(source.getAnime).toHaveBeenCalledTimes(1);
 
-    // When the sole caller aborts, upstream aborts and a next caller starts fresh.
+    // When the sole caller aborts, the fetch still completes and is stored:
+    // the next caller gets it instead of asking the source again.
     const c3 = new AbortController();
     const p3 = flight.get('slug-b', c3.signal);
     c3.abort(new Error('caller 3 aborted'));
     await expect(p3).rejects.toThrow('caller 3 aborted');
-    expect(capturedSignal?.aborted).toBe(true);
+    expect(capturedSignal?.aborted).toBe(false);
+    resolveSource(sampleDetail('slug-b'));
+    await vi.waitFor(() =>
+      expect(projection.upsertDetail).toHaveBeenCalledTimes(2),
+    );
 
     const p4 = flight.get('slug-b');
-    expect(source.getAnime).toHaveBeenCalledTimes(3);
-    resolveSource(sampleDetail('slug-b'));
     await expect(p4).resolves.toMatchObject({ slug: 'slug-b' });
+    expect(source.getAnime).toHaveBeenCalledTimes(2);
+
+    // Only shutdown cancels a fetch, and it is not counted as a failure.
+    const p5 = flight.get('slug-c');
+    flight.onModuleDestroy();
+    expect(capturedSignal?.aborted).toBe(true);
+    await expect(p5).rejects.toThrow('upstream aborted');
+    expect(flight.isCoolingDown('slug-c')).toBe(false);
   });
 
   it('rejects immediately when passed an already-aborted signal', async () => {
     const source = { getAnime: vi.fn() };
-    const flight = new AnimeDetailFlight(source as unknown as AnimeAv1Service);
+    const { flight } = createFlight(source);
     const controller = new AbortController();
     controller.abort(new Error('already aborted'));
 
@@ -301,13 +335,17 @@ describe('AnimeDetailFlight shared single-flight', () => {
           }),
       ),
     };
-    const flight = new AnimeDetailFlight(source as unknown as AnimeAv1Service);
+    const { flight } = createFlight(source);
 
     const p1 = flight.get('One-Piece');
     const p2 = flight.get(' one-piece ');
 
     expect(source.getAnime).toHaveBeenCalledTimes(1);
-    expect(source.getAnime).toHaveBeenCalledWith('one-piece');
+    // Always under the flight's own signal, whichever caller came first.
+    expect(source.getAnime).toHaveBeenCalledWith(
+      'one-piece',
+      expect.any(AbortSignal),
+    );
 
     const detail = sampleDetail('one-piece');
     resolveSource(detail);
@@ -363,12 +401,295 @@ describe('AnimeDetailFlight shared single-flight', () => {
             .detailFlight,
         ).toBe(flight);
       }
-      const homeService = moduleRef.get<{ projection?: ProjectionService }>(
-        HomeService,
-      );
-      expect(homeService.projection).toBe(moduleRef.get(ProjectionService));
+      expect(
+        (flight as unknown as { projection: ProjectionService }).projection,
+      ).toBe(moduleRef.get(ProjectionService));
     } finally {
       await moduleRef.close();
     }
+  });
+});
+
+describe('AnimeDetailFlight failure memory and cooldown', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('fetches a failing slug once per cooldown, doubling the wait up to the cap', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const source = {
+      getAnime: vi.fn(() =>
+        Promise.reject(new AnimeAv1UnavailableError('Source status 500')),
+      ),
+    };
+    const { flight } = createFlight(source);
+    const askMany = async (times: number) => {
+      for (let ask = 0; ask < times; ask++) {
+        await flight.get('broken').catch(() => undefined);
+      }
+    };
+
+    await askMany(10);
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    await expect(flight.get('broken')).rejects.toBeInstanceOf(
+      AnimeDetailCooldownError,
+    );
+    expect(flight.isCoolingDown('Broken')).toBe(true);
+    expect(flight.coolingDown()).toEqual(['broken']);
+
+    // Each further failure in a row doubles the wait: 30, 60, 120, 240, 360 (cap).
+    let elapsed = 0;
+    let calls = 1;
+    for (const wait of [30, 60, 120, 240, 360, 360]) {
+      vi.setSystemTime(start + elapsed + wait * 60_000 - 1);
+      await askMany(3);
+      expect(source.getAnime).toHaveBeenCalledTimes(calls);
+      vi.setSystemTime(start + elapsed + wait * 60_000);
+      await askMany(3);
+      expect(source.getAnime).toHaveBeenCalledTimes(++calls);
+      elapsed += wait * 60_000;
+    }
+    expect(DETAIL_COOLDOWN_MS).toBe(30 * 60_000);
+    expect(DETAIL_COOLDOWN_MAX_MS).toBe(360 * 60_000);
+
+    // A success clears the memory.
+    source.getAnime.mockResolvedValueOnce(sampleDetail('broken') as never);
+    vi.setSystemTime(start + elapsed + DETAIL_COOLDOWN_MAX_MS);
+    await expect(flight.get('broken')).resolves.toMatchObject({
+      slug: 'broken',
+    });
+    expect(flight.isCoolingDown('broken')).toBe(false);
+  });
+
+  it('marks a 404 not found once for all waiting callers and answers 404 from memory until the cooldown ends', async () => {
+    let rejectSource!: (error: Error) => void;
+    const source = {
+      getAnime: vi.fn(
+        () =>
+          new Promise<SourceAnimeDetail>((_resolve, reject) => {
+            rejectSource = reject;
+          }),
+      ),
+    };
+    const { flight, projection } = createFlight(source);
+
+    const waiting = [
+      flight.get('gone'),
+      flight.get('gone'),
+      flight.get('gone'),
+    ];
+    rejectSource(new AnimeAv1NotFoundError('/media/gone'));
+    for (const result of waiting) {
+      await expect(result).rejects.toBeInstanceOf(AnimeAv1NotFoundError);
+    }
+    await expect(flight.get('gone')).rejects.toBeInstanceOf(
+      AnimeAv1NotFoundError,
+    );
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    expect(projection.markNotFound).toHaveBeenCalledTimes(1);
+    expect(projection.markNotFound).toHaveBeenCalledWith('gone');
+  });
+
+  it('puts a slug whose detail cannot be stored in the same cooldown', async () => {
+    const source = {
+      getAnime: vi.fn(() => Promise.resolve(sampleDetail('bad-row'))),
+    };
+    const { flight, projection } = createFlight(source);
+    projection.upsertDetail.mockRejectedValue(new Error('constraint'));
+
+    for (let ask = 0; ask < 5; ask++) {
+      await flight.get('bad-row').catch(() => undefined);
+    }
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    expect(flight.isCoolingDown('bad-row')).toBe(true);
+  });
+
+  it('reuses a fresh result, but not for a caller that needs one fetched after a newer episode', async () => {
+    vi.useFakeTimers();
+    const source = {
+      getAnime: vi.fn((slug: string) => Promise.resolve(sampleDetail(slug))),
+    };
+    const { flight } = createFlight(source);
+
+    await flight.get('show');
+    await flight.get('show');
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+    // An episode published after that fetch started needs a new one.
+    vi.advanceTimersByTime(1_000);
+    const publishedAt = new Date(Date.now() - 500);
+    await flight.get('show', undefined, publishedAt);
+    expect(source.getAnime).toHaveBeenCalledTimes(2);
+    await flight.get('show', undefined, publishedAt);
+    expect(source.getAnime).toHaveBeenCalledTimes(2);
+
+    // Past the reuse window the stored anime's own freshness decides.
+    vi.advanceTimersByTime(DETAIL_REUSE_MS);
+    await flight.get('show');
+    expect(source.getAnime).toHaveBeenCalledTimes(3);
+  });
+
+  it('never runs two fetches of a slug at once, even for a caller that needs a newer one', async () => {
+    vi.useFakeTimers();
+    const resolvers: Array<(detail: SourceAnimeDetail) => void> = [];
+    let active = 0;
+    let maxActive = 0;
+    const source = {
+      getAnime: vi.fn(
+        (slug: string) =>
+          new Promise<SourceAnimeDetail>((resolve) => {
+            maxActive = Math.max(maxActive, ++active);
+            resolvers.push((detail) => {
+              active--;
+              resolve(detail);
+            });
+            void slug;
+          }),
+      ),
+    };
+    const { flight } = createFlight(source);
+
+    const early = flight.get('show');
+    vi.advanceTimersByTime(1_000);
+    const late = flight.get('show', undefined, new Date(Date.now() - 1));
+    await Promise.resolve();
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+    resolvers[0](sampleDetail('show'));
+    await expect(early).resolves.toMatchObject({ slug: 'show' });
+    await vi.waitFor(() => expect(source.getAnime).toHaveBeenCalledTimes(2));
+    resolvers[1](sampleDetail('show'));
+    await expect(late).resolves.toMatchObject({ slug: 'show' });
+    expect(maxActive).toBe(1);
+  });
+
+  it('shares one failure memory across every caller', async () => {
+    const source = {
+      getAnime: vi.fn(() => Promise.reject(new Error('offline'))),
+      getCatalog: vi.fn().mockResolvedValue({
+        results: [{ ...sampleDetail('broken'), id: 'src-broken' }],
+        page: 1,
+        perPage: 20,
+        totalPages: 1,
+        totalRecords: 1,
+        categories: [],
+        genres: [],
+        years: [1990, 2026],
+      }),
+    };
+    const projection = {
+      upsertDetail: vi.fn(),
+      markNotFound: vi.fn(),
+      findStored: vi.fn().mockResolvedValue(new Map()),
+      upsertAnime: vi.fn().mockResolvedValue({ id: 'db-broken' }),
+      replaceSnapshot: vi.fn().mockResolvedValue({}),
+    };
+    const flight = new AnimeDetailFlight(
+      source as unknown as AnimeAv1Service,
+      projection as unknown as ProjectionService,
+    );
+    const prisma = {
+      anime: {
+        findUnique: vi.fn().mockResolvedValue({
+          id: 'db-broken',
+          slug: 'broken',
+          title: 'Broken',
+          availability: 'AVAILABLE',
+          status: 'AIRING',
+          detailFetchedAt: new Date(Date.now() - 86_400_000),
+          nextRefreshAt: new Date(Date.now() - 60_000),
+          nextEpisodeAt: null,
+          lastFetchedAt: new Date(Date.now() - 86_400_000),
+          category: null,
+          genres: [],
+          incomingRelations: [],
+          outgoingRelations: [],
+        }),
+        // Honors the scheduler's exclusions, as the database does.
+        findMany: vi.fn(({ where }: { where: { slug: { notIn: string[] } } }) =>
+          Promise.resolve(
+            where.slug.notIn.includes('broken') ? [] : [{ slug: 'broken' }],
+          ),
+        ),
+        aggregate: vi.fn().mockResolvedValue({
+          _min: { startDate: null },
+          _max: { startDate: null },
+        }),
+      },
+      episode: {
+        findMany: vi.fn().mockResolvedValue([]),
+        count: vi.fn().mockResolvedValue(0),
+        aggregate: vi.fn().mockResolvedValue({
+          _min: { number: null },
+          _max: { number: null },
+        }),
+      },
+      snapshot: {
+        findUnique: vi.fn().mockResolvedValue(null),
+      },
+      category: { findMany: vi.fn().mockResolvedValue([]) },
+      genre: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const scheduler = new DetailRefreshScheduler(
+      new ConfigService({ JOBS_ENABLED: 'false' }),
+      prisma as unknown as PrismaService,
+      flight,
+    );
+    const animeService = new AnimeService(
+      prisma as unknown as PrismaService,
+      flight,
+    );
+    const catalogService = new CatalogService(
+      new ConfigService({ DATABASE_URL: 'postgresql://user@localhost/db' }),
+      prisma as unknown as PrismaService,
+      projection as unknown as ProjectionService,
+      source as unknown as AnimeAv1Service,
+      flight,
+    );
+
+    await scheduler.refreshDue();
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+
+    await animeService.getAnime('broken');
+    await animeService.getEpisodes('broken', 1);
+    await animeService.ensureAnime('broken');
+    await catalogService
+      .getCatalog({ page: 1, search: 'broken' })
+      .catch(() => undefined);
+    await scheduler.refreshDue();
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    // The scheduler's next pass leaves the cooling slug out of its query.
+    expect(prisma.anime.findMany).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          slug: { notIn: ['broken'] },
+        }) as unknown,
+      }),
+    );
+  });
+
+  it('gives premieres the scheduler cooldown in the request path too', () => {
+    const now = new Date('2026-12-23T12:00:00.000Z');
+    const due = {
+      status: 'UPCOMING',
+      nextEpisodeAt: new Date(now.getTime() - 86_400_000),
+      detailFetchedAt: new Date(now.getTime() - DUE_PREMIERE_COOLDOWN_MS),
+    };
+    expect(premiereRefreshDue(due, now)).toBe(true);
+    expect(
+      premiereRefreshDue(
+        {
+          ...due,
+          detailFetchedAt: new Date(due.detailFetchedAt.getTime() + 1),
+        },
+        now,
+      ),
+    ).toBe(false);
+    expect(premiereRefreshDue({ ...due, status: 'AIRING' }, now)).toBe(false);
+    expect(premiereRefreshDue({ ...due, nextEpisodeAt: null }, now)).toBe(
+      false,
+    );
   });
 });

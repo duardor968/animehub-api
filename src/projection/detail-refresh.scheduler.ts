@@ -3,17 +3,14 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
-  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { PrismaService } from '../prisma/prisma.service';
-import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import {
-  AnimeAv1NotFoundError,
-  AnimeAv1Service,
-} from '../source/animeav1.service';
-import { ProjectionService } from './projection.service';
+  AnimeDetailFlight,
+  DUE_PREMIERE_COOLDOWN_MS,
+} from '../source/anime-detail-flight';
 
 const INTERVAL_MS = 5 * 60_000;
 const BUDGET_MS = 2 * 60_000;
@@ -21,8 +18,6 @@ const BATCH_SIZE = 20;
 /** Pause after every source request: one at a time, never back to back. */
 const SOURCE_GAP_MS = 1_000;
 const DAY_MS = 86_400_000;
-// Cooldown between retries of a due premiere whose source nextDate stays in the past.
-export const DUE_PREMIERE_COOLDOWN_MS = 60 * 60_000;
 export const DETAIL_REFRESH_STARTUP_DELAY_MS = 20_000;
 
 /**
@@ -39,17 +34,11 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
   private controller?: AbortController;
   private active?: Promise<void>;
   private stopped = false;
-  private readonly retries = new Map<string, number>();
 
   constructor(
     private readonly config: ConfigService,
     private readonly prisma: PrismaService,
-    private readonly source: AnimeAv1Service,
-    private readonly projection: ProjectionService,
-    @Optional()
-    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
-      source,
-    ),
+    private readonly detailFlight: AnimeDetailFlight,
   ) {}
 
   onModuleInit() {
@@ -83,10 +72,10 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
     try {
       for (;;) {
         const now = new Date();
-        for (const [slug, retryAt] of this.retries) {
-          if (retryAt <= now.getTime()) this.retries.delete(slug);
-        }
-        const excluded = [...new Set([...this.retries.keys(), ...processed])];
+        // Anime waiting out a failure (shared with every other caller).
+        const excluded = [
+          ...new Set([...this.detailFlight.coolingDown(), ...processed]),
+        ];
         const candidates = await this.prisma.anime.findMany({
           where: {
             slug: { notIn: excluded },
@@ -117,20 +106,10 @@ export class DetailRefreshScheduler implements OnModuleInit, OnModuleDestroy {
         if (candidates.length === 0) return;
         for (const { slug } of candidates) {
           processed.add(slug);
-          try {
-            const detail = await this.detailFlight.get(slug, signal);
-            signal.throwIfAborted();
-            await this.projection.upsertDetail(detail);
-          } catch (error) {
-            if (signal.aborted) return;
-            this.retries.set(slug, Date.now() + 30 * 60_000);
-            if (error instanceof AnimeAv1NotFoundError)
-              await this.projection.markNotFound(slug);
-            else
-              this.logger.warn(
-                `Detail refresh failed for ${slug}: ${String(error)}`,
-              );
-          }
+          // The flight stores the detail, marks a 404, logs and keeps the
+          // cooldown that the query above excludes.
+          await this.detailFlight.get(slug, signal).catch(() => undefined);
+          if (signal.aborted) return;
           await sleep(SOURCE_GAP_MS, undefined, { signal }).catch(
             () => undefined,
           );

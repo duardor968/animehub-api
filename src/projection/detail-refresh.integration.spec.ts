@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import { AnimeService } from '../anime/anime.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { SourceAnimeDetail } from '../source/source.types';
 import { ProjectionService } from './projection.service';
@@ -97,18 +98,17 @@ describe.skipIf(!testUrl)(
           Promise.resolve(slug === newer.slug ? newer : unrelated),
         ),
       };
+      const flight = new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection,
+      );
       const worker = new DetailRefreshScheduler(
         new ConfigService({ JOBS_ENABLED: 'false' }),
         prisma,
-        source as unknown as AnimeAv1Service,
-        projection,
+        flight,
       );
       await worker.refreshDue();
-      const api = new AnimeService(
-        prisma,
-        projection,
-        source as unknown as AnimeAv1Service,
-      );
+      const api = new AnimeService(prisma, flight);
       const storedOld = await api.getAnime(old.slug);
       expect(storedOld.data.relations).toEqual([]);
       expect(storedOld.data.incomingRelations).toMatchObject([

@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { Pool } from 'pg';
 import { CatalogService } from '../catalog/catalog.service';
 import { PrismaService } from '../prisma/prisma.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { SourceAnimeDetail } from '../source/source.types';
 import { ProjectionService } from './projection.service';
@@ -174,6 +175,10 @@ describe.skipIf(!testUrl)(
         prisma,
         catalogProjection,
         source as unknown as AnimeAv1Service,
+        new AnimeDetailFlight(
+          source as unknown as AnimeAv1Service,
+          catalogProjection,
+        ),
       );
       for (let page = 1; page <= 4; page++) {
         const response = await catalog.getCatalog({

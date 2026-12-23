@@ -3,6 +3,10 @@ import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
 import {
+  AnimeDetailFlight,
+  DUE_PREMIERE_COOLDOWN_MS,
+} from '../source/anime-detail-flight';
+import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
   AnimeAv1UnavailableError,
@@ -54,6 +58,7 @@ interface HarnessOptions {
   nextEpisodeAt?: Date | null;
   cached?: boolean;
   detailed?: boolean;
+  detailFetchedAt?: Date;
 }
 
 function toEpisodeRecord(episode: SourceEpisode) {
@@ -90,7 +95,9 @@ function createHarness(options: HarnessOptions = {}) {
     mature: false,
     availability: 'AVAILABLE',
     detailFetchedAt:
-      options.detailed === false ? null : new Date(Date.now() - 20 * 60_000),
+      options.detailed === false
+        ? null
+        : (options.detailFetchedAt ?? new Date(Date.now() - 20 * 60_000)),
     lastFetchedAt: new Date(Date.now() - 20 * 60_000),
     nextRefreshAt: options.nextRefreshAt ?? new Date(Date.now() - 60_000),
     outgoingRelations: [],
@@ -133,12 +140,12 @@ function createHarness(options: HarnessOptions = {}) {
     }),
     markNotFound: vi.fn(() => Promise.resolve(undefined)),
   };
-  const service = new AnimeService(
-    prisma as unknown as PrismaService,
-    projection as unknown as ProjectionService,
+  const flight = new AnimeDetailFlight(
     source as unknown as AnimeAv1Service,
+    projection as unknown as ProjectionService,
   );
-  return { service, prisma, source };
+  const service = new AnimeService(prisma as unknown as PrismaService, flight);
+  return { service, prisma, source, projection, flight };
 }
 
 describe('AnimeService episode freshness', () => {
@@ -242,6 +249,8 @@ describe('AnimeService episode freshness', () => {
         // nextDate says the premiere is already due.
         nextRefreshAt: new Date(Date.now() + 2 * 60 * 60_000),
         nextEpisodeAt: new Date(Date.now() - 60_000),
+        // Its last fetch is older than the premiere cooldown.
+        detailFetchedAt: new Date(Date.now() - DUE_PREMIERE_COOLDOWN_MS - 1),
       });
       source.getAnime.mockResolvedValue({
         ...sourceDetail,
@@ -260,6 +269,61 @@ describe('AnimeService episode freshness', () => {
       expect(second.meta.totalRecords).toBe(1);
     },
   );
+});
+
+describe('AnimeService upstream politeness', () => {
+  it('fetches a premiere stuck in the past once per cooldown, however many requests ask', async () => {
+    const { service, source } = createHarness({
+      status: 'UPCOMING',
+      initialEpisodes: [],
+      nextRefreshAt: new Date(Date.now() + 6 * 60 * 60_000),
+      nextEpisodeAt: new Date(Date.now() - 2 * 86_400_000),
+      detailFetchedAt: new Date(Date.now() - DUE_PREMIERE_COOLDOWN_MS - 1),
+    });
+    // The source keeps answering the same past nextDate.
+    source.getAnime.mockResolvedValue({
+      ...sourceDetail,
+      status: 'UPCOMING',
+      nextEpisodeAt: new Date(Date.now() - 2 * 86_400_000),
+    });
+
+    for (let request = 0; request < 10; request++) {
+      await service.getEpisodes('airing-show', 1);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+  });
+
+  it('fetches a failing work once per cooldown across getAnime, getEpisodes and ensureAnime', async () => {
+    const { service, source } = createHarness();
+    source.getAnime.mockRejectedValue(
+      new AnimeAv1UnavailableError('upstream unavailable'),
+    );
+
+    for (let request = 0; request < 5; request++) {
+      await service.getAnime('airing-show');
+      await service.getEpisodes('airing-show', 1);
+      await service.ensureAnime('airing-show');
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers an unknown slug 404 once upstream, then from the cooldown without counting it again', async () => {
+    const { service, source, projection } = createHarness({ cached: false });
+    source.getAnime.mockRejectedValue(new AnimeAv1NotFoundError('/media/x'));
+
+    for (let request = 0; request < 3; request++) {
+      await expect(service.getAnime('zz-missing')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    }
+
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+    expect(projection.markNotFound).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('AnimeService episode bounds', () => {

@@ -5,10 +5,13 @@ import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
 } from '../source/animeav1.service';
+import {
+  AnimeDetailFlight,
+  DUE_PREMIERE_COOLDOWN_MS,
+} from '../source/anime-detail-flight';
 import { ProjectionService } from './projection.service';
 import {
   DETAIL_REFRESH_STARTUP_DELAY_MS,
-  DUE_PREMIERE_COOLDOWN_MS,
   DetailRefreshScheduler,
 } from './detail-refresh.scheduler';
 
@@ -28,13 +31,16 @@ function harness(batches: string[][]) {
     upsertDetail: vi.fn().mockResolvedValue({}),
     markNotFound: vi.fn().mockResolvedValue(undefined),
   };
-  const scheduler = new DetailRefreshScheduler(
-    new ConfigService({ JOBS_ENABLED: 'false' }),
-    prisma as unknown as PrismaService,
+  const flight = new AnimeDetailFlight(
     source as unknown as AnimeAv1Service,
     projection as unknown as ProjectionService,
   );
-  return { prisma, source, projection, scheduler };
+  const scheduler = new DetailRefreshScheduler(
+    new ConfigService({ JOBS_ENABLED: 'false' }),
+    prisma as unknown as PrismaService,
+    flight,
+  );
+  return { prisma, source, projection, scheduler, flight };
 }
 
 describe('detail refresh over the whole catalog', () => {
@@ -113,9 +119,11 @@ describe('detail refresh over the whole catalog', () => {
     const h = harness([['new']]);
     h.scheduler.onModuleInit();
     expect(h.prisma.anime.findMany).not.toHaveBeenCalled();
+    let upstream: AbortSignal | undefined;
     h.source.getAnime.mockImplementation(
       (_slug: string, signal?: AbortSignal) =>
         new Promise((_resolve, reject) => {
+          upstream = signal;
           signal?.addEventListener(
             'abort',
             () => reject(new Error('aborted')),
@@ -127,6 +135,10 @@ describe('detail refresh over the whole catalog', () => {
     await vi.waitFor(() => expect(h.source.getAnime).toHaveBeenCalled());
     await h.scheduler.onModuleDestroy();
     await pending;
+    // The shared fetch belongs to AnimeDetailFlight, which cancels it on its
+    // own shutdown.
+    h.flight.onModuleDestroy();
+    expect(upstream?.aborted).toBe(true);
     expect(h.projection.upsertDetail).not.toHaveBeenCalled();
   });
 
@@ -137,11 +149,13 @@ describe('detail refresh over the whole catalog', () => {
       const scheduler = new DetailRefreshScheduler(
         new ConfigService({ JOBS_ENABLED: 'true' }),
         { anime: { findMany } } as unknown as PrismaService,
-        { getAnime: vi.fn() } as unknown as AnimeAv1Service,
-        {
-          upsertDetail: vi.fn(),
-          markNotFound: vi.fn(),
-        } as unknown as ProjectionService,
+        new AnimeDetailFlight(
+          { getAnime: vi.fn() } as unknown as AnimeAv1Service,
+          {
+            upsertDetail: vi.fn(),
+            markNotFound: vi.fn(),
+          } as unknown as ProjectionService,
+        ),
       );
 
       scheduler.onModuleInit();
@@ -242,8 +256,10 @@ describe('detail refresh over the whole catalog', () => {
       const scheduler = new DetailRefreshScheduler(
         new ConfigService({ JOBS_ENABLED: 'false' }),
         { anime: { findMany } } as unknown as PrismaService,
-        source as unknown as AnimeAv1Service,
-        projection as unknown as ProjectionService,
+        new AnimeDetailFlight(
+          source as unknown as AnimeAv1Service,
+          projection as unknown as ProjectionService,
+        ),
       );
 
       // First pass fetches it once and exits without looping.

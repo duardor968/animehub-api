@@ -5,7 +5,10 @@ import type {
   StoredSummary,
 } from '../projection/projection.service';
 import { AnimeDetailFlight } from '../source/anime-detail-flight';
-import { AnimeAv1Service } from '../source/animeav1.service';
+import {
+  AnimeAv1NotFoundError,
+  AnimeAv1Service,
+} from '../source/animeav1.service';
 import type {
   SourceAnimeSummary,
   SourceEpisode,
@@ -131,11 +134,20 @@ function createHarness() {
   };
   const detail = vi.fn(() => Promise.reject(new Error('detail unavailable')));
   Object.assign(source, { getAnime: detail });
+  const projection = {
+    upsertDetail: vi.fn(() => Promise.resolve({})),
+    markNotFound: vi.fn(() => Promise.resolve()),
+  };
+  const flight = new AnimeDetailFlight(
+    source as unknown as AnimeAv1Service,
+    projection as unknown as ProjectionService,
+  );
   const service = new HomeService(
     store as unknown as HomeStore,
     source as unknown as AnimeAv1Service,
+    flight,
   );
-  return { service, source, store, snapshots, detail };
+  return { service, source, store, snapshots, detail, projection, flight };
 }
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
@@ -338,7 +350,7 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
 
   it('aborts optional enrichment inside the same deadline without undoing published core', async () => {
     vi.useFakeTimers();
-    const { service, store, detail } = createHarness();
+    const { service, store, detail, flight } = createHarness();
     let signal!: AbortSignal;
     detail.mockImplementation(((_slug: string, value: AbortSignal) => {
       signal = value;
@@ -351,9 +363,15 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     const refreshing = service.refreshIfDue();
     await vi.advanceTimersByTimeAsync(HOME_REFRESH_TIMEOUT_MS + 1);
     await refreshing;
-    expect(signal.aborted).toBe(true);
+    // The job stops waiting at its deadline. The shared fetch it started
+    // completes under AnimeDetailFlight's own bounded policy and is stored
+    // for the next caller instead of being thrown away; only shutdown
+    // cancels it.
+    expect(signal.aborted).toBe(false);
     expect(store.publish).toHaveBeenCalledTimes(1);
     expect(store.enrichDetail).not.toHaveBeenCalled();
+    flight.onModuleDestroy();
+    expect(signal.aborted).toBe(true);
   });
 
   it('fetches only the details not stored or out of date', async () => {
@@ -393,6 +411,8 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
         ['recent-current', stored('recent-current', later)],
         ['recent-renamed', stored('recent-renamed', later)],
         ['recent-due', stored('recent-due', earlier)],
+        // The recent episode's anime is detailed after it published.
+        [sourceAnime.id, stored(sourceAnime.id, later)],
       ]),
     );
 
@@ -429,6 +449,30 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     expect([1, 2, 3, 4, 5, 6, 30].map(homeBackoffMs)).toEqual([
       30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000,
     ]);
+  });
+
+  it('fetches a failing work once per cooldown across enrichment, new-episode refresh and every cycle', async () => {
+    const { service, store, detail } = createHarness();
+
+    for (let cycle = 0; cycle < 5; cycle++) await service.refreshIfDue();
+
+    // Five full refreshes publish, and the work is featured, recent and has
+    // a new episode, yet the source is asked once.
+    expect(store.publish).toHaveBeenCalledTimes(5);
+    expect(detail).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks a 404 from the home refresh not found once', async () => {
+    const { service, detail, projection } = createHarness();
+    detail.mockImplementation(() =>
+      Promise.reject(new AnimeAv1NotFoundError('/media/airing-show')),
+    );
+
+    for (let cycle = 0; cycle < 5; cycle++) await service.refreshIfDue();
+
+    expect(detail).toHaveBeenCalledTimes(1);
+    expect(projection.markNotFound).toHaveBeenCalledTimes(1);
+    expect(projection.markNotFound).toHaveBeenCalledWith(sourceAnime.slug);
   });
 
   it('refreshes detail through single-flight when a newly published episode appears in recentEpisodes', async () => {
@@ -476,8 +520,10 @@ describe('HomeService cache-only reads and coordinated refresh', () => {
     const service = new HomeService(
       store as unknown as HomeStore,
       source as unknown as AnimeAv1Service,
-      new AnimeDetailFlight(source as unknown as AnimeAv1Service),
-      projection as unknown as ProjectionService,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      ),
     );
 
     await service.refreshIfDue();

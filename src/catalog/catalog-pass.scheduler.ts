@@ -3,7 +3,6 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
-  Optional,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
@@ -13,10 +12,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { bySlug, ProjectionService } from '../projection/projection.service';
 import { isCatalogCapped } from '../source/animeav1.constants';
 import { AnimeDetailFlight } from '../source/anime-detail-flight';
-import {
-  AnimeAv1NotFoundError,
-  AnimeAv1Service,
-} from '../source/animeav1.service';
+import { AnimeAv1Service } from '../source/animeav1.service';
 import { CATALOG_PASS_KEY, isDegenerateCatalogPage } from './catalog.service';
 
 const LEASE_KEY = 'catalog-pass';
@@ -59,10 +55,7 @@ export class CatalogPassScheduler implements OnModuleInit, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly source: AnimeAv1Service,
     private readonly projection: ProjectionService,
-    @Optional()
-    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
-      source,
-    ),
+    private readonly detailFlight: AnimeDetailFlight,
   ) {}
 
   onModuleInit() {
@@ -173,20 +166,14 @@ export class CatalogPassScheduler implements OnModuleInit, OnModuleDestroy {
       });
       unlisted = missing.length;
       for (const { slug } of missing) {
+        // A recent failure is the answer until its cooldown ends.
+        if (this.detailFlight.isCoolingDown(slug)) continue;
         requests++;
-        try {
-          await this.projection.upsertDetail(
-            await this.detailFlight.get(slug, signal),
-          );
-        } catch (error) {
-          signal.throwIfAborted();
-          if (error instanceof AnimeAv1NotFoundError)
-            await this.projection.markNotFound(slug);
-          else
-            this.logger.warn(
-              `Catalog pass check of ${slug} failed: ${String(error)}`,
-            );
-        }
+        // The flight stores the detail, marks a 404 (two make it
+        // unavailable), logs a failure and keeps its cooldown.
+        await this.detailFlight
+          .get(slug, signal)
+          .catch(() => signal.throwIfAborted());
         await sleep(SOURCE_GAP_MS, undefined, { signal });
       }
       await this.projection.replaceSnapshot(

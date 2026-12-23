@@ -2,18 +2,17 @@ import {
   Injectable,
   Logger,
   NotFoundException,
-  Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { AnimeResponseDto, EpisodePageResponseDto } from '../common/contracts';
 import { serializeDetail, serializeEpisode } from '../common/serializers';
 import { PrismaService } from '../prisma/prisma.service';
-import { ProjectionService } from '../projection/projection.service';
-import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import {
-  AnimeAv1NotFoundError,
-  AnimeAv1Service,
-} from '../source/animeav1.service';
+  AnimeDetailCooldownError,
+  AnimeDetailFlight,
+  premiereRefreshDue,
+} from '../source/anime-detail-flight';
+import { AnimeAv1NotFoundError } from '../source/animeav1.service';
 import { sourceDeadline, waitForSource } from '../source/source-wait';
 
 const detailInclude = {
@@ -44,12 +43,7 @@ export class AnimeService {
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly projection: ProjectionService,
-    private readonly source: AnimeAv1Service,
-    @Optional()
-    private readonly detailFlight: AnimeDetailFlight = new AnimeDetailFlight(
-      source,
-    ),
+    private readonly detailFlight: AnimeDetailFlight,
   ) {}
 
   async getAnime(slug: string): Promise<AnimeResponseDto> {
@@ -115,12 +109,10 @@ export class AnimeService {
     // Home and Schedule trigger event-driven refreshes when a new episode
     // publishes, and DetailRefreshScheduler catches due premieres. Serve the
     // stored episode list immediately and revalidate stale details in the
-    // background; only the first-ever detail fetch above blocks.
+    // background; only the first-ever detail fetch above blocks. A premiere
+    // still due after its fetch waits the scheduler's cooldown, not a request.
     const now = new Date();
-    const premiereIsDue =
-      (anime.status === 'UPCOMING' || anime.status === 'PAUSED') &&
-      anime.nextEpisodeAt !== null &&
-      anime.nextEpisodeAt <= now;
+    const premiereIsDue = premiereRefreshDue(anime, now);
     const canStillGainEpisodes = anime.status !== 'FINISHED';
     if (
       anime.detailFetchedAt &&
@@ -188,11 +180,10 @@ export class AnimeService {
     if (active) return active;
     const promise = (async () => {
       try {
-        const source = await this.detailFlight.get(key);
-        await this.projection.upsertDetail(source);
+        // The flight stores the detail, marks a 404 and keeps the cooldown.
+        await this.detailFlight.get(key);
       } catch (error) {
         if (error instanceof AnimeAv1NotFoundError) {
-          await this.projection.markNotFound(key);
           const cached = await this.prisma.anime.findUnique({
             where: { slug: key },
           });
@@ -218,6 +209,8 @@ export class AnimeService {
   }
 
   private refreshInBackground(slug: string, operation: string) {
+    // A recent failure already logged; the stored data is served meanwhile.
+    if (this.detailFlight.isCoolingDown(slug)) return;
     void this.refresh(slug).catch((error) => {
       this.logger.warn(
         `${operation} refresh failed for ${slug}: ${
@@ -243,6 +236,7 @@ export class AnimeService {
       if (await waitForSource(this.refresh(slug), deadline)) return;
       this.logger.warn(`Refresh of ${slug} ran late; serving stored data.`);
     } catch (error) {
+      if (error instanceof AnimeDetailCooldownError) return;
       this.logger.warn(
         `Refresh failed for ${slug}; serving stored data: ${
           error instanceof Error ? error.message : String(error)

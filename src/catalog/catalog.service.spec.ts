@@ -3,10 +3,12 @@ import { ConfigService } from '@nestjs/config';
 import { vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { SOURCE_WAIT_MS } from '../source/source-wait';
 import type { SourceCatalog } from '../source/source.types';
 import {
+  CATALOG_DETAIL_BUDGET_MS,
   CATALOG_DETAIL_CONCURRENCY,
   catalogYearRange,
   CatalogService,
@@ -90,6 +92,10 @@ it('persists the relation graph fetched while enriching a new catalog entry', as
     prisma as unknown as PrismaService,
     projection as unknown as ProjectionService,
     source as unknown as AnimeAv1Service,
+    new AnimeDetailFlight(
+      source as unknown as AnimeAv1Service,
+      projection as unknown as ProjectionService,
+    ),
   );
   const response = await service.getCatalog({ page: 1, search: 'new' });
   expect(response.data[0].slug).toBe('new');
@@ -175,6 +181,10 @@ describe('CatalogService out-of-range pages', () => {
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      ),
     );
 
     const response = await service.getCatalog({ page: 51, search: 'a' });
@@ -228,6 +238,7 @@ describe('CatalogService out-of-range pages', () => {
       prisma as unknown as PrismaService,
       {} as ProjectionService,
       {} as AnimeAv1Service,
+      new AnimeDetailFlight({} as AnimeAv1Service, {} as ProjectionService),
     );
 
     const response = await service.getCatalog({
@@ -291,6 +302,10 @@ describe('CatalogService out-of-range pages', () => {
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      ),
     );
 
     await expect(
@@ -325,6 +340,10 @@ describe('CatalogService source deadline', () => {
       prisma as unknown as PrismaService,
       {} as ProjectionService,
       source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        {} as ProjectionService,
+      ),
     );
     return { service, source };
   }
@@ -366,6 +385,7 @@ describe('CatalogService suggestions', () => {
       {} as PrismaService,
       {} as ProjectionService,
       {} as AnimeAv1Service,
+      new AnimeDetailFlight({} as AnimeAv1Service, {} as ProjectionService),
     );
     const data = Array.from({ length: 20 }, (_, index) => ({ id: `${index}` }));
     const getCatalog = vi
@@ -427,6 +447,10 @@ describe('CatalogService long-stale pages', () => {
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      ),
     );
     return { service, source, fetchedAt };
   }
@@ -573,6 +597,10 @@ describe('CatalogService search refresh', () => {
       prisma as unknown as PrismaService,
       projection as unknown as ProjectionService,
       source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      ),
     );
     return { service, source, projection };
   }
@@ -661,6 +689,7 @@ describe('CatalogService search refresh', () => {
       prisma as unknown as PrismaService,
       {} as ProjectionService,
       {} as AnimeAv1Service,
+      new AnimeDetailFlight({} as AnimeAv1Service, {} as ProjectionService),
     );
 
     const first = await service.getCatalog({ page: 1, search: 'cached' });
@@ -670,5 +699,92 @@ describe('CatalogService search refresh', () => {
     expect(first.meta.genres).toEqual(second.meta.genres);
     expect(prisma.category.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.genre.findMany).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('CatalogService search detail politeness', () => {
+  afterEach(() => vi.useRealTimers());
+
+  function setup(getAnime: () => Promise<unknown>) {
+    const entry = {
+      id: 'listed',
+      slug: 'listed',
+      title: 'Listed',
+      synopsis: null,
+      posterUrl: 'https://cdn.test/listed.jpg',
+      backdropUrl: 'https://cdn.test/listed.jpg',
+      category: null,
+      genres: [],
+      status: 'AIRING' as const,
+      startDate: null,
+      mature: false,
+    };
+    const prisma = {
+      snapshot: { findUnique: vi.fn().mockResolvedValue(null) },
+      anime: {
+        aggregate: vi.fn().mockResolvedValue({
+          _min: { startDate: null },
+          _max: { startDate: null },
+        }),
+      },
+      category: { findMany: vi.fn().mockResolvedValue([]) },
+      genre: { findMany: vi.fn().mockResolvedValue([]) },
+    };
+    const projection = {
+      findStored: vi.fn().mockResolvedValue(new Map()),
+      upsertAnime: vi.fn().mockResolvedValue({ id: 'db-listed' }),
+      upsertDetail: vi.fn().mockResolvedValue({ id: 'db-listed' }),
+      markNotFound: vi.fn().mockResolvedValue(undefined),
+      replaceSnapshot: vi.fn().mockResolvedValue({}),
+    };
+    const source = {
+      getCatalog: vi.fn().mockResolvedValue({
+        results: [entry],
+        totalRecords: 1,
+        totalPages: 1,
+        categories: [],
+        genres: [],
+        years: [1990, 2026],
+      }),
+      getAnime: vi.fn(getAnime),
+    };
+    const service = new CatalogService(
+      config,
+      prisma as unknown as PrismaService,
+      projection as unknown as ProjectionService,
+      source as unknown as AnimeAv1Service,
+      new AnimeDetailFlight(
+        source as unknown as AnimeAv1Service,
+        projection as unknown as ProjectionService,
+      ),
+    );
+    return { service, source, projection, entry };
+  }
+
+  it('asks the source once for a failing result across searches inside its cooldown', async () => {
+    const h = setup(() => Promise.reject(new Error('offline')));
+
+    for (const search of ['lis', 'list', 'listed']) {
+      await h.service.getCatalog({ page: 1, search }).catch(() => undefined);
+    }
+
+    expect(h.source.getCatalog).toHaveBeenCalledTimes(3);
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(h.projection.upsertAnime).toHaveBeenCalledWith(h.entry);
+  });
+
+  it('stores the listed summary once its detail budget is spent', async () => {
+    vi.useFakeTimers();
+    const h = setup(() => new Promise(() => {}));
+
+    const searching = h.service
+      .getCatalog({ page: 1, search: 'listed' })
+      .catch(() => undefined);
+    await vi.advanceTimersByTimeAsync(CATALOG_DETAIL_BUDGET_MS);
+    await searching;
+
+    expect(h.source.getAnime).toHaveBeenCalledTimes(1);
+    expect(h.projection.upsertAnime).toHaveBeenCalledWith(h.entry);
+    expect(h.projection.replaceSnapshot).toHaveBeenCalledTimes(1);
   });
 });

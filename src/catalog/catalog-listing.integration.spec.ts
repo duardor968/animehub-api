@@ -6,6 +6,7 @@ import { Pool } from 'pg';
 import { AnimeStatus } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
+import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
 import { CatalogQueryDto } from './catalog-query.dto';
 import { CATALOG_PASS_KEY, CatalogService } from './catalog.service';
@@ -178,6 +179,10 @@ describe.skipIf(!testUrl)(
         prisma,
         new ProjectionService(prisma),
         {} as AnimeAv1Service,
+        new AnimeDetailFlight(
+          {} as AnimeAv1Service,
+          new ProjectionService(prisma),
+        ),
       );
       const categories = new Map<string, string>();
       for (const slug of ['tv-anime', 'pelicula', 'ova', 'especial', 'ona'])
