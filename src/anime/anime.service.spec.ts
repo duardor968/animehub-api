@@ -422,6 +422,61 @@ describe('AnimeService unknown slugs', () => {
   });
 });
 
+describe('AnimeService spelling of an unknown slug', () => {
+  const spelledBySource = (real: string) => {
+    const harness = createHarness({ cached: false });
+    harness.source.getAnime.mockImplementation((slug) =>
+      slug === real
+        ? Promise.resolve({ ...sourceDetail, slug })
+        : Promise.reject(new AnimeAv1NotFoundError(slug)),
+    );
+    const asked = () =>
+      harness.source.getAnime.mock.calls.map(([slug]) => slug);
+    return { ...harness, asked };
+  };
+
+  it.each([
+    ['Castlevania', 'Castlevania', ['Castlevania']],
+    ['One-Piece', 'one-piece', ['One-Piece', 'one-piece']],
+    [' one-piece ', 'one-piece', ['one-piece']],
+  ])('finds %j as %j', async (typed, real, requests) => {
+    const { service, asked } = spelledBySource(real);
+
+    await expect(service.getAnime(typed)).resolves.toBeDefined();
+    expect(asked()).toEqual(requests);
+  });
+
+  it('answers 404 after the spelling typed and the lowercase one, and asks for neither again', async () => {
+    const { service, asked } = spelledBySource('Castlevania');
+
+    for (let request = 0; request < 3; request++) {
+      await expect(service.getAnime('CASTLEVANIA')).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      await expect(
+        service.getEpisodes('castlevania', 1),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    }
+    expect(asked()).toEqual(['CASTLEVANIA', 'castlevania']);
+
+    await expect(service.ensureAnime('Castlevania')).resolves.toBeDefined();
+    expect(asked()).toHaveLength(3);
+  });
+
+  it('does not try the lowercase one after an outage', async () => {
+    const { service, source } = createHarness({ cached: false });
+    source.getAnime.mockRejectedValue(new AnimeAv1UnavailableError('down'));
+
+    await expect(service.getAnime('One-Piece')).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+    await expect(service.getAnime('one-piece')).rejects.toBeInstanceOf(
+      ServiceUnavailableException,
+    );
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('AnimeService source deadline', () => {
   afterEach(() => vi.useRealTimers());
 

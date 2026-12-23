@@ -1,4 +1,4 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { Test, type TestingModule } from '@nestjs/testing';
 import { stringify } from 'devalue';
@@ -291,6 +291,40 @@ describe.skipIf(!testUrl)(
       // LIKE wildcards do not match another anime.
       answers.set('one%25', () => new Response(null, { status: 404 }));
       await expect(anime.getAnime('one%')).rejects.toThrow('Anime not found.');
+    }, 20_000);
+
+    it('finds a slug asked before it is stored, whoever typed another spelling first', async () => {
+      const missing = () => new Response(null, { status: 404 });
+      answers.set('Castlevania', () => media('Castlevania'));
+      answers.set('castlevania', missing);
+      answers.set('One-Piece', missing);
+      answers.set('one-piece', () => media('one-piece'));
+
+      // Two people at once; the source has only the second one's spelling.
+      const [lowercase, exact] = await Promise.allSettled([
+        anime.getAnime('castlevania'),
+        anime.getAnime('Castlevania'),
+      ]);
+      expect(exact).toMatchObject({
+        status: 'fulfilled',
+        value: { data: { slug: 'Castlevania' } },
+      });
+      if (lowercase.status === 'rejected')
+        expect(lowercase.reason).toBeInstanceOf(NotFoundException);
+      // One request each, or only the right one when it came first.
+      expect(['Castlevania', 'castlevania,Castlevania']).toContain(
+        asked.join(),
+      );
+      // Stored, it is found whatever the case.
+      await expect(anime.getAnime('castlevania')).resolves.toMatchObject({
+        data: { slug: 'Castlevania' },
+      });
+
+      asked = [];
+      await expect(anime.getEpisodes('One-Piece', 1)).resolves.toMatchObject({
+        meta: { totalRecords: 0 },
+      });
+      expect(asked).toEqual(['One-Piece', 'one-piece']);
     }, 20_000);
   },
 );

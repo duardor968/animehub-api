@@ -346,11 +346,93 @@ describe('AnimeDetailFlight shared single-flight', () => {
     ]);
 
     // A failure names the stored anime, for its mark and for the scheduler's
-    // query, and counts for any case.
+    // query. A 404 counts for that spelling only, any other for any case.
     await expect(flight.get('Gone')).rejects.toThrow();
     expect(projection.markNotFound).toHaveBeenCalledWith('Gone');
     expect(flight.coolingDown()).toEqual(['Gone']);
-    expect(flight.isCoolingDown('gone')).toBe(true);
+    expect(flight.isCoolingDown('Gone')).toBe(true);
+    expect(flight.isCoolingDown('gone')).toBe(false);
+
+    source.getAnime.mockRejectedValueOnce(new AnimeAv1UnavailableError('502'));
+    await expect(flight.get('Down')).rejects.toThrow();
+    expect(flight.isCoolingDown('down')).toBe(true);
+    await expect(flight.get('down')).rejects.toBeInstanceOf(
+      AnimeDetailCooldownError,
+    );
+    expect(source.getAnime).toHaveBeenCalledTimes(3);
+  });
+
+  describe('two spellings of a slug the source has as "Castlevania"', () => {
+    /** Each request waits for its answer, so that the callers overlap. */
+    function overlapping() {
+      const answers: Array<() => void> = [];
+      const source = {
+        getAnime: vi.fn(
+          (slug: string) =>
+            new Promise<SourceAnimeDetail>((resolve, reject) => {
+              answers.push(() =>
+                slug === 'Castlevania'
+                  ? resolve(sampleDetail(slug))
+                  : reject(new AnimeAv1NotFoundError(slug)),
+              );
+            }),
+        ),
+      };
+      const asked = () => source.getAnime.mock.calls.map(([slug]) => slug);
+      const answer = async (request: number) => {
+        await vi.waitFor(() => expect(answers).toHaveLength(request));
+        answers[request - 1]();
+      };
+      return { ...createFlight(source), asked, answer };
+    }
+
+    it('asks once when the right one comes first', async () => {
+      const { flight, asked, answer } = overlapping();
+      const right = flight.get('Castlevania');
+      const wrong = flight.get('castlevania');
+      await answer(1);
+
+      await expect(right).resolves.toMatchObject({ slug: 'Castlevania' });
+      await expect(wrong).resolves.toMatchObject({ slug: 'Castlevania' });
+      expect(asked()).toEqual(['Castlevania']);
+    });
+
+    it('asks with the right one after the 404 of the other, one flight at a time', async () => {
+      const { flight, asked, answer } = overlapping();
+      const wrong = flight.get('castlevania');
+      const refused = expect(wrong).rejects.toBeInstanceOf(
+        AnimeAv1NotFoundError,
+      );
+      // Two people with the right one: they share the second request too.
+      const right = [flight.get('Castlevania'), flight.get('Castlevania')];
+      expect(asked()).toEqual(['castlevania']);
+      await answer(1);
+      await refused;
+      await vi.waitFor(() =>
+        expect(asked()).toEqual(['castlevania', 'Castlevania']),
+      );
+      // The refused spelling waits for the one being fetched now.
+      const again = flight.get('castlevania');
+      await answer(2);
+
+      for (const caller of [...right, again]) {
+        await expect(caller).resolves.toMatchObject({ slug: 'Castlevania' });
+      }
+      expect(asked()).toHaveLength(2);
+      expect(flight.isCoolingDown('Castlevania')).toBe(false);
+    });
+
+    it('starts no second request at shutdown', async () => {
+      const { flight, asked, answer } = overlapping();
+      const callers = [flight.get('castlevania'), flight.get('Castlevania')];
+      flight.onModuleDestroy();
+      await answer(1);
+
+      for (const { status } of await Promise.allSettled(callers)) {
+        expect(status).toBe('rejected');
+      }
+      expect(asked()).toEqual(['castlevania']);
+    });
   });
 
   it('normalizes the single-flight key so One-Piece and one-piece share one upstream call', async () => {
@@ -486,6 +568,34 @@ describe('AnimeDetailFlight failure memory and cooldown', () => {
       slug: 'broken',
     });
     expect(flight.isCoolingDown('broken')).toBe(false);
+  });
+
+  it('doubles the wait of an anime through any failure of its spelling, untouched by the 404 of another', async () => {
+    vi.useFakeTimers();
+    const down = new AnimeAv1UnavailableError('Source status 500');
+    const source = {
+      getAnime: vi.fn((slug: string) =>
+        Promise.reject(
+          slug === 'Castlevania' ? down : new AnimeAv1NotFoundError(slug),
+        ),
+      ),
+    };
+    const { flight } = createFlight(source);
+    const minutesBlocked = async (slug: string) => {
+      await flight.get(slug).catch(() => undefined);
+      let minutes = 0;
+      for (; flight.isCoolingDown(slug); minutes += 30)
+        vi.setSystemTime(Date.now() + 30 * 60_000);
+      return minutes;
+    };
+
+    expect(await minutesBlocked('Castlevania')).toBe(30);
+    expect(await minutesBlocked('Castlevania')).toBe(60);
+    expect(await minutesBlocked('castlevania')).toBe(30);
+    // Its third failure in a row, a 404 this time.
+    source.getAnime.mockRejectedValueOnce(new AnimeAv1NotFoundError('gone'));
+    expect(await minutesBlocked('Castlevania')).toBe(120);
+    expect(await minutesBlocked('Castlevania')).toBe(240);
   });
 
   it('marks a 404 not found once for all waiting callers and answers 404 from memory until the cooldown ends', async () => {

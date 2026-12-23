@@ -72,7 +72,7 @@ export class AnimeService implements OnModuleDestroy {
     let { anime } = located;
     if (!anime) {
       await this.fetchUnknown(slug, deadline);
-      anime = await find(slug);
+      ({ anime } = await this.locate(requested, find));
     } else if (!anime.detailFetchedAt) {
       await this.refreshWithin(slug, deadline);
       anime = await find(slug);
@@ -117,7 +117,7 @@ export class AnimeService implements OnModuleDestroy {
     let { anime } = located;
     if (!anime) {
       await this.fetchUnknown(slug, deadline);
-      anime = await find(slug);
+      ({ anime } = await this.locate(requested, find));
     } else if (!anime.detailFetchedAt) {
       await this.refreshWithin(slug, deadline);
       anime = await find(slug);
@@ -141,7 +141,7 @@ export class AnimeService implements OnModuleDestroy {
       canStillGainEpisodes &&
       (anime.nextRefreshAt <= now || premiereIsDue)
     ) {
-      this.refreshInBackground(slug, 'expired episodes');
+      this.refreshInBackground(anime.slug, 'expired episodes');
     }
     const perPage = 50;
     const [episodes, bounds] = await Promise.all([
@@ -189,7 +189,7 @@ export class AnimeService implements OnModuleDestroy {
     let { anime } = located;
     if (!anime) {
       await this.fetchUnknown(slug, deadline);
-      anime = await find(slug);
+      ({ anime } = await this.locate(requested, find));
     } else if (!anime.detailFetchedAt) {
       await this.refreshWithin(slug, deadline);
       anime = await find(slug);
@@ -209,7 +209,8 @@ export class AnimeService implements OnModuleDestroy {
    * The stored anime a requested slug names, and its slug as the source spells
    * it. Whatever the case typed, one anime is one slug: nearly all are
    * lowercase, and the few that are not ("Castlevania") keep their own
-   * spelling, which the source insists on.
+   * spelling, which the source insists on. Not stored, it is the slug as it
+   * was requested.
    */
   private async locate<T>(
     requested: string,
@@ -217,15 +218,17 @@ export class AnimeService implements OnModuleDestroy {
   ): Promise<{ slug: string; anime: T | null }> {
     const key = detailKey(requested);
     const anime = await find(key);
+    if (anime) return { slug: key, anime };
+    const unknown = { slug: requested.trim(), anime: null };
     // LIKE wildcards never appear in a slug and would match other anime.
-    if (anime || /[%_\\]/.test(key)) return { slug: key, anime };
+    if (/[%_\\]/.test(key)) return unknown;
     const spelled = await this.prisma.anime.findFirst({
       where: { slug: { equals: key, mode: 'insensitive' } },
       select: { slug: true },
     });
     return spelled
       ? { slug: spelled.slug, anime: await find(spelled.slug) }
-      : { slug: key, anime: null };
+      : unknown;
   }
 
   /**
@@ -309,9 +312,19 @@ export class AnimeService implements OnModuleDestroy {
   }
 
   // Nothing is stored to answer with: past the deadline the request fails as
-  // an unavailable source would (503).
+  // an unavailable source would (503). A slug the source does not have as it
+  // was typed is tried once in lowercase, as nearly all are.
   private async fetchUnknown(slug: string, deadline: number) {
-    if (!(await this.refreshUntil(slug, deadline))) throw unavailable();
+    const lowercase = detailKey(slug);
+    const done = await this.refreshUntil(slug, deadline).catch(
+      (error: unknown) => {
+        if (!(error instanceof NotFoundException) || slug === lowercase) {
+          throw error;
+        }
+        return this.refreshUntil(lowercase, deadline);
+      },
+    );
+    if (!done) throw unavailable();
   }
 
   // A stored anime is served as it is when its refresh fails or runs late.

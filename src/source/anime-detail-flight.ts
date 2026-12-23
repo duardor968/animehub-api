@@ -112,8 +112,10 @@ interface Failure {
  * Only shutdown aborts a started fetch.
  *
  * Slugs share a flight, a result and a failure whatever their case, but the
- * source is case-sensitive ("Castlevania" exists, "castlevania" is a 404):
- * callers pass a slug as the source or the stored anime spells it, and
+ * source is case-sensitive ("Castlevania" exists, "castlevania" is a 404), so
+ * a 404 speaks only for the spelling asked: it blocks no other one, and a
+ * caller that shared the flight of another spelling then asks with its own.
+ * Callers pass a slug as the source or the stored anime spells it, and
  * AnimeService resolves the ones people type.
  */
 @Injectable()
@@ -123,6 +125,7 @@ export class AnimeDetailFlight implements OnModuleDestroy {
   /** The flights waiting for a slot, oldest first. */
   private readonly queue = new Set<Flight>();
   private active = 0;
+  /** By failureKey: a 404 under its spelling, any other under its anime. */
   private readonly failures = new Map<string, Failure>();
   private readonly recent = new Map<
     string,
@@ -170,10 +173,13 @@ export class AnimeDetailFlight implements OnModuleDestroy {
       return Promise.reject(shutdownError());
     }
     const key = detailKey(slug);
+    const spelling = slug.trim();
     const now = Date.now();
     this.prune(now);
-    const failure = this.failures.get(key);
-    if (failure && now < failure.retryAt) {
+    const current = this.inFlight.get(key);
+    const failure = this.activeFailure(slug, now);
+    // Another spelling being fetched may still turn out to be this anime.
+    if (failure && (!current || current.slug === spelling)) {
       return Promise.reject(
         failure.notFound
           ? new AnimeAv1NotFoundError(`/media/${failure.slug}`)
@@ -192,7 +198,6 @@ export class AnimeDetailFlight implements OnModuleDestroy {
     ) {
       return Promise.resolve(recent.stored);
     }
-    const current = this.inFlight.get(key);
     // One still queued will be fetched after any moment asked for.
     if (current && current.startedAt !== null && current.startedAt < after) {
       return this.wait(
@@ -203,20 +208,24 @@ export class AnimeDetailFlight implements OnModuleDestroy {
         signal,
       ).then(() => this.getStored(slug, signal, freshAfter));
     }
-    const flight = current ?? this.open(slug.trim());
+    const flight = current ?? this.open(spelling);
     flight.waiters++;
-    return this.wait(flight.promise, signal, () => {
+    const result = this.wait(flight.promise, signal, () => {
       flight.waiters--;
       if (flight.waiters === 0 && flight.startedAt === null) {
         this.drop(flight, abortError(signal));
       }
     });
+    if (flight.slug === spelling) return result;
+    return result.catch((error: unknown) => {
+      if (!(error instanceof AnimeAv1NotFoundError)) throw error;
+      return this.getStored(slug, signal, freshAfter);
+    });
   }
 
   /** Whether `slug` is waiting out a failure (callers skip it quietly). */
   isCoolingDown(slug: string) {
-    const failure = this.failures.get(detailKey(slug));
-    return failure !== undefined && Date.now() < failure.retryAt;
+    return this.activeFailure(slug, Date.now()) !== undefined;
   }
 
   /** The slugs waiting out a failure now. */
@@ -225,6 +234,17 @@ export class AnimeDetailFlight implements OnModuleDestroy {
     return [...this.failures.values()]
       .filter((failure) => now < failure.retryAt)
       .map((failure) => failure.slug);
+  }
+
+  /** What `slug` failed of: its anime's failure and the 404 of its spelling. */
+  private failuresOf(slug: string): Failure[] {
+    return [false, true].flatMap(
+      (notFound) => this.failures.get(failureKey(slug, notFound)) ?? [],
+    );
+  }
+
+  private activeFailure(slug: string, now: number) {
+    return this.failuresOf(slug).find((failure) => now < failure.retryAt);
   }
 
   private open(slug: string): Flight {
@@ -291,7 +311,9 @@ export class AnimeDetailFlight implements OnModuleDestroy {
         detail,
         anime: await this.projection.upsertDetail(detail),
       };
-      this.failures.delete(key);
+      for (const notFound of [false, true]) {
+        this.failures.delete(failureKey(slug, notFound));
+      }
       this.remember(this.recent, key, { stored, startedAt }, MAX_RECENT);
       return stored;
     } catch (error) {
@@ -311,17 +333,20 @@ export class AnimeDetailFlight implements OnModuleDestroy {
   }
 
   private recordFailure(slug: string, notFound: boolean, error: unknown) {
-    const key = detailKey(slug);
     const now = Date.now();
-    const count = (this.failures.get(key)?.count ?? 0) + 1;
+    // In a row; a 404 does not count what another spelling failed of.
+    const previous = this.failuresOf(slug)
+      .filter((failure) => !notFound || failure.slug === slug)
+      .map((failure) => failure.count);
+    const count = Math.max(0, ...previous) + 1;
     const wait = Math.min(
       DETAIL_COOLDOWN_MS * 2 ** (count - 1),
       DETAIL_COOLDOWN_MAX_MS,
     );
-    this.recent.delete(key);
+    this.recent.delete(detailKey(slug));
     this.remember(
       this.failures,
-      key,
+      failureKey(slug, notFound),
       { slug, count, retryAt: now + wait, notFound },
       MAX_FAILURES,
     );
@@ -390,6 +415,11 @@ export class AnimeDetailFlight implements OnModuleDestroy {
 /** What one anime's flight, result and failure are kept under. */
 export function detailKey(slug: string) {
   return slug.trim().toLowerCase();
+}
+
+/** The space keeps a spelling's 404 apart from its anime's (trimmed) key. */
+function failureKey(slug: string, notFound: boolean) {
+  return notFound ? ` ${slug.trim()}` : detailKey(slug);
 }
 
 function abortError(signal?: AbortSignal): Error {
