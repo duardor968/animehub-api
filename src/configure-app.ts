@@ -85,7 +85,7 @@ export function createOpenApiDocument(
   const openApiConfig = new DocumentBuilder()
     .setTitle('AnimeHub API')
     .setDescription(
-      'Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; las respuestas incompletas, los errores y el resto de rutas llevan no-store.',
+      'Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, cambios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; las respuestas incompletas, los errores y el resto de rutas llevan no-store.',
     )
     .setVersion('1.0.0')
     .addServer('https://animehub-api.duardo.dev', 'Producción')

@@ -1251,6 +1251,96 @@
         "tags": ["catalog"]
       }
     },
+    "/api/v1/anime/changes": {
+      "get": {
+        "description": "Todos los anime con changedAt igual o posterior a since, del cambio más antiguo al más reciente. La respuesta es la misma para todos: con since en punto o a y media lleva Cache-Control \"public, max-age=60, s-maxage=300, stale-while-revalidate=600\"; con cualquier otro, no-store. La siguiente consulta usa como since el meta.until recibido, que ya viene redondeado; por eso un anime puede repetirse con el mismo changedAt, y entonces no hay nada nuevo. Con meta.complete en false la lista llega vacía (since tiene más de 30 días o hay más de 2.000 anime) y hay que repasarlos todos.",
+        "operationId": "AnimeController_getChanges",
+        "parameters": [
+          {
+            "name": "since",
+            "required": true,
+            "in": "query",
+            "description": "Fecha y hora ISO 8601 con zona horaria; una futura se rechaza.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AnimeChangesResponseDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "La solicitud no supera la validación.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Se superó temporalmente el límite de solicitudes.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que conviene esperar antes de reintentar.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "El servidor no pudo completar la operación.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "La dependencia necesaria no está disponible o no respondió a tiempo: a AnimeAV1 se le esperan como máximo 8 s.",
+            "headers": {
+              "Retry-After": {
+                "description": "Segundos que conviene esperar antes de reintentar.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProblemDetailsDto"
+                }
+              }
+            }
+          }
+        },
+        "summary": "Lista los anime cuya información cambió desde un momento",
+        "tags": ["anime"]
+      }
+    },
     "/api/v1/anime/{slug}": {
       "get": {
         "operationId": "AnimeController_getAnime",
@@ -1272,6 +1362,16 @@
               "type": "string",
               "enum": ["all", "unreciprocated"],
               "default": "all"
+            }
+          },
+          {
+            "name": "asOf",
+            "required": false,
+            "in": "query",
+            "description": "Cambio que la respuesta debe incluir: el changedAt del anime en /anime/changes o, en un repaso completo, su meta.until. No altera la respuesta; evita recibir una copia de caché anterior a ese momento.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
             }
           }
         ],
@@ -1369,6 +1469,27 @@
             "in": "path",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "asOf",
+            "required": false,
+            "in": "query",
+            "description": "Cambio que la respuesta debe incluir: el changedAt del anime en /anime/changes o, en un repaso completo, su meta.until. No altera la respuesta; evita recibir una copia de caché anterior a ese momento.",
+            "schema": {
+              "type": "string",
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "order",
+            "required": false,
+            "in": "query",
+            "description": "Orden por número. Con desc, la primera página trae los más recientes.",
+            "schema": {
+              "type": "string",
+              "enum": ["asc", "desc"],
+              "default": "asc"
             }
           },
           {
@@ -2117,7 +2238,7 @@
   },
   "info": {
     "title": "AnimeHub API",
-    "description": "Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; las respuestas incompletas, los errores y el resto de rutas llevan no-store.",
+    "description": "Contrato público REST compartido por AnimeHub Web y Desktop. Los GET públicos (portada, horario, catálogo, sugerencias, fichas, episodios, cambios, sitemap y último lanzamiento de Desktop) llevan Cache-Control public y un ETag débil, y responden 304 sin cuerpo cuando If-None-Match coincide; las respuestas incompletas, los errores y el resto de rutas llevan no-store.",
     "version": "1.0.0",
     "contact": {}
   },
@@ -3062,6 +3183,65 @@
           }
         },
         "required": ["data"]
+      },
+      "AnimeChangeDto": {
+        "type": "object",
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Último cambio de lo que un cliente guarda o muestra de este anime: título, sinopsis, imagen de origen, estado, fechas, número de episodios, géneros, tráiler, disponibilidad, episodios nuevos o modificados y relaciones, tanto las suyas como las que otros anime tienen con él. No cuentan la nota ni los votos, ni los datos propios de los anime relacionados, que figuran aparte."
+          },
+          "latestEpisodePublishedAt": {
+            "type": "string",
+            "format": "date-time",
+            "nullable": true,
+            "description": "Publicación del episodio más reciente visto en la portada o el horario; null si ninguno pasó por ellos."
+          },
+          "status": {
+            "type": "string",
+            "enum": ["UNKNOWN", "AIRING", "FINISHED", "UPCOMING", "PAUSED"]
+          }
+        },
+        "required": ["slug", "changedAt", "latestEpisodePublishedAt", "status"]
+      },
+      "AnimeChangesMetaDto": {
+        "type": "object",
+        "properties": {
+          "since": {
+            "type": "string",
+            "format": "date-time",
+            "description": "El since recibido, en UTC."
+          },
+          "until": {
+            "type": "string",
+            "format": "date-time",
+            "description": "since de la siguiente consulta: ningún cambio anterior a este momento queda por aparecer."
+          },
+          "complete": {
+            "type": "boolean",
+            "description": "false: no se puede saber qué cambió desde since. data llega vacía y hay que repasar todos los anime; después se sigue desde until."
+          }
+        },
+        "required": ["since", "until", "complete"]
+      },
+      "AnimeChangesResponseDto": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AnimeChangeDto"
+            }
+          },
+          "meta": {
+            "$ref": "#/components/schemas/AnimeChangesMetaDto"
+          }
+        },
+        "required": ["data", "meta"]
       },
       "RelationDto": {
         "type": "object",

@@ -35,8 +35,9 @@ matches by mistake still answers `no-store` and is never kept.
     (`bypass_by_default`)
   - **Browser TTL**: Respect origin TTL
   - **Cache key**: keep the default (the whole query string is part of the
-    key: catalog filters, `page`, `search`, `q`, `channel`, `manifests` and
-    `incomingRelations` select different answers); turning on
+    key: catalog filters, `page`, `order`, `search`, `q`, `channel`,
+    `manifests`, `incomingRelations` and `since` select different answers, and
+    `asOf` a copy made after a change); turning on
     **Sort query string** is safe.
   - **Serve stale content while revalidating**: on (default), so
     `stale-while-revalidate` applies.
@@ -70,10 +71,11 @@ ruleset (add it to the existing rules; a `PUT` replaces them all):
   whatever the path. `http.request.headers.names` keeps the original case, so
   it is lowercased first.
 - **Paths**: the same list as `PUBLIC_ROUTES` in `src/common/http-cache.ts`.
-  `/anime/*` without a second segment is the detail; `/anime/*/episodes` is the
-  episode list. `wildcard` matches `/` too and is case-insensitive; the origin
-  routes are case-sensitive, so anything else that matches is a 404 with
-  `no-store`. Keep this list in step when a public route is added.
+  `/anime/*` without a second segment is the detail and `/anime/changes`;
+  `/anime/*/episodes` is the episode list. `wildcard` matches `/` too and is
+  case-insensitive; the origin routes are case-sensitive, so anything else that
+  matches is a 404 with `no-store`. Keep this list in step when a public route
+  is added.
 - **`bypass_by_default`**: a response without `Cache-Control` is not kept.
 
 ## CORS and Vary

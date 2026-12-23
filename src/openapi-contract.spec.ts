@@ -32,11 +32,19 @@ describe('generated OpenAPI contract', () => {
       ].sort(),
     );
     expect(queryNames('/api/v1/catalog/suggestions')).toEqual(['q']);
-    expect(queryNames('/api/v1/anime/{slug}/episodes')).toEqual(['page']);
+    expect(queryNames('/api/v1/anime/{slug}/episodes')).toEqual([
+      'asOf',
+      'order',
+      'page',
+    ]);
+    expect(queryNames('/api/v1/anime/changes')).toEqual(['since']);
   });
 
   it('documents the opt-in compact form of the anime detail', () => {
-    expect(queryNames('/api/v1/anime/{slug}')).toEqual(['incomingRelations']);
+    expect(queryNames('/api/v1/anime/{slug}')).toEqual([
+      'asOf',
+      'incomingRelations',
+    ]);
   });
 
   it('publishes production/local servers and an opaque job capability', () => {

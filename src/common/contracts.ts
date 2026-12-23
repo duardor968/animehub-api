@@ -175,6 +175,52 @@ export class AnimeResponseDto {
   @ApiProperty({ type: FreshnessDto }) meta!: FreshnessDto;
 }
 
+export class AnimeChangeDto {
+  @ApiProperty() slug!: string;
+  @ApiProperty({
+    format: 'date-time',
+    description:
+      'Último cambio de lo que un cliente guarda o muestra de este anime: título, sinopsis, imagen de origen, estado, fechas, número de episodios, géneros, tráiler, disponibilidad, episodios nuevos o modificados y relaciones, tanto las suyas como las que otros anime tienen con él. No cuentan la nota ni los votos, ni los datos propios de los anime relacionados, que figuran aparte.',
+  })
+  changedAt!: string;
+  @ApiProperty({
+    type: String,
+    format: 'date-time',
+    nullable: true,
+    description:
+      'Publicación del episodio más reciente visto en la portada o el horario; null si ninguno pasó por ellos.',
+  })
+  latestEpisodePublishedAt!: string | null;
+  @ApiProperty({
+    enum: ['UNKNOWN', 'AIRING', 'FINISHED', 'UPCOMING', 'PAUSED'],
+  })
+  status!: string;
+}
+
+export class AnimeChangesMetaDto {
+  @ApiProperty({
+    format: 'date-time',
+    description: 'El since recibido, en UTC.',
+  })
+  since!: string;
+  @ApiProperty({
+    format: 'date-time',
+    description:
+      'since de la siguiente consulta: ningún cambio anterior a este momento queda por aparecer.',
+  })
+  until!: string;
+  @ApiProperty({
+    description:
+      'false: no se puede saber qué cambió desde since. data llega vacía y hay que repasar todos los anime; después se sigue desde until.',
+  })
+  complete!: boolean;
+}
+
+export class AnimeChangesResponseDto {
+  @ApiProperty({ type: [AnimeChangeDto] }) data!: AnimeChangeDto[];
+  @ApiProperty({ type: AnimeChangesMetaDto }) meta!: AnimeChangesMetaDto;
+}
+
 export class EpisodePageMetaDto {
   @ApiProperty() page!: number;
   @ApiProperty() perPage!: number;

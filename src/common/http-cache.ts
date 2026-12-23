@@ -5,7 +5,7 @@ import type {
   FastifyRequest,
   RouteOptions,
 } from 'fastify';
-import type { AnimeResponseDto } from './contracts';
+import type { AnimeChangesResponseDto, AnimeResponseDto } from './contracts';
 import type { DesktopReleaseResponseDto } from '../desktop/desktop.dto';
 
 /**
@@ -68,12 +68,20 @@ export const PUBLIC_CACHE_CONTROL = {
     'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400',
   /** Airing, upcoming or stale details, and every episode page. */
   changingAnime: 'public, max-age=60, s-maxage=180, stale-while-revalidate=300',
+  /** An older copy only tells its client to ask from an earlier moment. */
+  changes: 'public, max-age=60, s-maxage=300, stale-while-revalidate=600',
   catalog: 'public, max-age=120, s-maxage=600, stale-while-revalidate=3600',
   search: 'public, max-age=120, s-maxage=900, stale-while-revalidate=1800',
   desktopRelease:
     'public, max-age=300, s-maxage=300, stale-while-revalidate=300',
   sitemap: 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400',
 } as const;
+
+/**
+ * GET /anime/changes answers from any moment, but only these are shared: one
+ * copy each half hour, whoever asks.
+ */
+export const CHANGES_STEP_MS = 30 * 60_000;
 
 const fixed =
   (value: string): CachePolicy =>
@@ -91,6 +99,13 @@ function animePolicy(body: unknown): string {
   return settled
     ? PUBLIC_CACHE_CONTROL.finishedAnime
     : PUBLIC_CACHE_CONTROL.changingAnime;
+}
+
+function changesPolicy(body: unknown): string | null {
+  const { since } = (body as AnimeChangesResponseDto).meta;
+  return Date.parse(since) % CHANGES_STEP_MS === 0
+    ? PUBLIC_CACHE_CONTROL.changes
+    : null;
 }
 
 function catalogPolicy(body: unknown, request: FastifyRequest): string | null {
@@ -134,6 +149,7 @@ function sitemapPolicy(body: unknown): string | null {
 export const PUBLIC_ROUTES: Readonly<Record<string, CachePolicy>> = {
   '/api/v1/home': fixed(PUBLIC_CACHE_CONTROL.home),
   '/api/v1/schedule': fixed(PUBLIC_CACHE_CONTROL.schedule),
+  '/api/v1/anime/changes': changesPolicy,
   '/api/v1/anime/:slug': animePolicy,
   // An episode page does not say whether its anime is finished.
   '/api/v1/anime/:slug/episodes': fixed(PUBLIC_CACHE_CONTROL.changingAnime),

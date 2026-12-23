@@ -105,7 +105,7 @@ Las rutas de negocio están bajo `/api/v1`:
 | Recurso                | Rutas principales                                                                     |
 | ---------------------- | ------------------------------------------------------------------------------------- |
 | Descubrimiento         | `GET /home`, `GET /catalog`, `GET /catalog/suggestions`, `GET /schedule`              |
-| Anime y episodios      | `GET /anime/:slug`, `GET /anime/:slug/episodes`                                       |
+| Anime y episodios      | `GET /anime/:slug`, `GET /anime/:slug/episodes`, `GET /anime/changes`                 |
 | Enlaces de un episodio | `POST /anime/:slug/downloads/resolve`                                                 |
 | Lotes                  | `POST /anime/:slug/download-jobs`, `GET /download-jobs/:id`                           |
 | Control de trabajos    | `POST /download-jobs/:id/retry`, `POST /download-jobs/:id/cancel`                     |

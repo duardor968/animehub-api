@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Injectable,
   Logger,
   NotFoundException,
@@ -6,8 +7,12 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import pLimit from 'p-limit';
-import { AnimeResponseDto, EpisodePageResponseDto } from '../common/contracts';
-import { partialIf } from '../common/http-cache';
+import {
+  AnimeChangesResponseDto,
+  AnimeResponseDto,
+  EpisodePageResponseDto,
+} from '../common/contracts';
+import { CHANGES_STEP_MS, partialIf } from '../common/http-cache';
 import { serializeDetail, serializeEpisode } from '../common/serializers';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -24,6 +29,10 @@ import { sourceDeadline, waitForSource } from '../source/source-wait';
  * has dozens, and a person opening a new anime must not wait behind them.
  */
 export const BACKFILL_CONCURRENCY = 2;
+
+/** How far back GET /anime/changes answers, and with how many anime. */
+export const CHANGES_WINDOW_DAYS = 30;
+export const CHANGES_MAX_ANIME = 2_000;
 
 const detailInclude = {
   category: true,
@@ -61,6 +70,73 @@ export class AnimeService implements OnModuleDestroy {
 
   onModuleDestroy() {
     this.backfillLimit.clearQueue();
+  }
+
+  /** The anime whose stored information changed at or after `since`. */
+  async getChanges(since: Date): Promise<AnimeChangesResponseDto> {
+    const { now, settled } = await this.settledMoment();
+    if (since > now) {
+      throw new BadRequestException('since must not be in the future');
+    }
+    const answer = (changes: AnimeChangesResponseDto['data'] | null) => ({
+      data: changes ?? [],
+      meta: {
+        since: since.toISOString(),
+        // Rounded down, the next question is one that every client shares,
+        // and this answer keeps its ETag until something changes.
+        until: new Date(
+          Math.floor(settled.getTime() / CHANGES_STEP_MS) * CHANGES_STEP_MS,
+        ).toISOString(),
+        complete: changes !== null,
+      },
+    });
+    if (now.getTime() - since.getTime() > CHANGES_WINDOW_DAYS * 86_400_000) {
+      return answer(null);
+    }
+    const changed = await this.prisma.anime.findMany({
+      where: { changedAt: { gte: since } },
+      orderBy: [{ changedAt: 'asc' }, { slug: 'asc' }],
+      take: CHANGES_MAX_ANIME + 1,
+      select: {
+        slug: true,
+        changedAt: true,
+        latestEpisodePublishedAt: true,
+        status: true,
+      },
+    });
+    if (changed.length > CHANGES_MAX_ANIME) return answer(null);
+    return answer(
+      changed.map((anime) => ({
+        slug: anime.slug,
+        changedAt: anime.changedAt.toISOString(),
+        latestEpisodePublishedAt:
+          anime.latestEpisodePublishedAt?.toISOString() ?? null,
+        status: anime.status,
+      })),
+    );
+  }
+
+  /**
+   * A moment with nothing left to appear before it. A change is stamped when
+   * it is written and seen when it commits, so the oldest transaction still
+   * open holds the moment back. It is read before the changes, in its own
+   * statement: a transaction that ends in between is then in the answer, and
+   * one that starts in between stamps later. PostgreSQL shows this role its
+   * own transactions, and every writer connects with it.
+   */
+  private async settledMoment() {
+    const [row] = await this.prisma.$queryRaw<
+      { now: bigint; settled: bigint }[]
+    >`
+      SELECT (extract(epoch FROM statement_timestamp()) * 1000)::bigint AS "now",
+             (extract(epoch FROM least(statement_timestamp(), min("xact_start"))) * 1000)::bigint AS "settled"
+      FROM pg_stat_activity
+      WHERE "datname" = current_database() AND "backend_type" = 'client backend'
+    `;
+    return {
+      now: new Date(Number(row.now)),
+      settled: new Date(Number(row.settled)),
+    };
   }
 
   async getAnime(requested: string): Promise<AnimeResponseDto> {
@@ -108,6 +184,7 @@ export class AnimeService implements OnModuleDestroy {
   async getEpisodes(
     requested: string,
     page: number,
+    order: 'asc' | 'desc' = 'asc',
   ): Promise<EpisodePageResponseDto> {
     const deadline = sourceDeadline();
     const find = (slug: string) =>
@@ -147,7 +224,7 @@ export class AnimeService implements OnModuleDestroy {
     const [episodes, bounds] = await Promise.all([
       this.prisma.episode.findMany({
         where: { animeId: anime.id },
-        orderBy: { number: 'asc' },
+        orderBy: { number: order },
         skip: (page - 1) * perPage,
         take: perPage,
       }),
