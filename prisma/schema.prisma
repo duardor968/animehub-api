@@ -304,7 +304,7 @@ model DownloadJobItem {
   @@index([jobId, status])
 }
 
-// MISSING: the source answered that it has no such image (404/410).
+// MISSING: the source answered that it has no such image (403/404/410).
 enum MediaAssetStatus {
   READY
   FAILED
