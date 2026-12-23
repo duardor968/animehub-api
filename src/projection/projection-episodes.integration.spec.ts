@@ -177,6 +177,36 @@ describe.skipIf(!testUrl)(
       expect(Math.abs(lastSeen - Date.now())).toBeLessThan(60_000);
     }, 30_000);
 
+    it('keeps decimal episode numbers and rewrites only the one that changed', async () => {
+      const decimals = (numbers: number[]) => ({
+        ...detail(
+          numbers.map((number, index) => ({
+            ...episode(number),
+            id: `decimal-${index}`,
+          })),
+        ),
+        id: 'decimal',
+        slug: 'decimal',
+      });
+      const rows = () =>
+        prisma.episode.findMany({
+          where: { anime: { slug: 'decimal' } },
+          orderBy: { sourceId: 'asc' },
+        });
+      // 12.5 sits between 12 and 13; 0.1 has no exact binary form.
+      await projection.upsertDetail(decimals([12, 12.5, 13, 0.1]));
+      const before = await rows();
+      expect(before.map((row) => row.number)).toEqual([12, 12.5, 13, 0.1]);
+
+      await new Promise((done) => setTimeout(done, 20));
+      await projection.upsertDetail(decimals([12, 12.75, 13, 0.1]));
+      const after = await rows();
+      expect(after.map((row) => row.number)).toEqual([12, 12.75, 13, 0.1]);
+      expect(after[1].id).toBe(before[1].id);
+      for (const index of [0, 2, 3])
+        expect(after[index]).toEqual(before[index]);
+    });
+
     it('fails the detail write, as before, when two episodes share a number', async () => {
       const clash = [episode(1), { ...episode(2), id: 'other-1', number: 1 }];
       await expect(projection.upsertDetail(detail(clash))).rejects.toThrow();
