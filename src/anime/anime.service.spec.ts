@@ -4,6 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { ProjectionService } from '../projection/projection.service';
 import {
   AnimeDetailFlight,
+  DETAIL_CONCURRENCY,
   DUE_PREMIERE_COOLDOWN_MS,
 } from '../source/anime-detail-flight';
 import {
@@ -109,6 +110,7 @@ function createHarness(options: HarnessOptions = {}) {
   const prisma = {
     anime: {
       findUnique: vi.fn(() => Promise.resolve(cached ? anime : null)),
+      findFirst: vi.fn(() => Promise.resolve(null)),
       findUniqueOrThrow: vi.fn(() => Promise.resolve(anime)),
     },
     episode: {
@@ -123,7 +125,9 @@ function createHarness(options: HarnessOptions = {}) {
       }),
     },
   };
-  const source = { getAnime: vi.fn<() => Promise<SourceAnimeDetail>>() };
+  const source = {
+    getAnime: vi.fn<(slug: string) => Promise<SourceAnimeDetail>>(),
+  };
   const projection = {
     upsertDetail: vi.fn((detail: SourceAnimeDetail) => {
       cached = true;
@@ -445,6 +449,70 @@ describe('AnimeService source deadline', () => {
 
     expect(response?.data.map((episode) => episode.number)).toEqual([8]);
     expect(source.getAnime).toHaveBeenCalledOnce();
+  });
+});
+
+describe('AnimeService episodes not known yet', () => {
+  afterEach(() => vi.useRealTimers());
+
+  const unfetched = () =>
+    createHarness({ detailed: false, initialEpisodes: [] });
+
+  it('answers 503 while the first detail fails and through its cooldown', async () => {
+    const { service, source } = unfetched();
+    source.getAnime.mockRejectedValue(new AnimeAv1UnavailableError('down'));
+
+    for (let request = 0; request < 2; request++) {
+      await expect(
+        service.getEpisodes('airing-show', 1),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    }
+    expect(source.getAnime).toHaveBeenCalledTimes(1);
+  });
+
+  it('answers 503 when the first detail passes the deadline', async () => {
+    vi.useFakeTimers();
+    const { service, source } = unfetched();
+    source.getAnime.mockImplementation(() => new Promise(() => {}));
+
+    const outcome = expect(
+      service.getEpisodes('airing-show', 1),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await vi.advanceTimersByTimeAsync(SOURCE_WAIT_MS);
+    await outcome;
+  });
+
+  it('answers an empty list once the detail says there are none', async () => {
+    const { service, source } = unfetched();
+    source.getAnime.mockResolvedValue(sourceDetail);
+
+    await expect(service.getEpisodes('airing-show', 1)).resolves.toMatchObject({
+      data: [],
+      meta: { totalRecords: 0 },
+    });
+  });
+});
+
+describe('AnimeService behind a full flight', () => {
+  afterEach(() => vi.useRealTimers());
+
+  it('gives up the detail of a request past its deadline while it is still queued', async () => {
+    vi.useFakeTimers();
+    const { service, source, flight } = createHarness({ cached: false });
+    source.getAnime.mockImplementation(() => new Promise(() => {}));
+    for (let index = 0; index < DETAIL_CONCURRENCY; index++) {
+      void flight.get(`busy-${index}`).catch(() => undefined);
+    }
+
+    const outcome = expect(
+      service.getAnime('one-piece'),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    await vi.advanceTimersByTimeAsync(SOURCE_WAIT_MS);
+    await outcome;
+
+    expect((flight as unknown as { queue: Set<unknown> }).queue.size).toBe(0);
+    expect(flight.isCoolingDown('one-piece')).toBe(false);
+    expect(source.getAnime.mock.calls.flat()).not.toContain('one-piece');
   });
 });
 
