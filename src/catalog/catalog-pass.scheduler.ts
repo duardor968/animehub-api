@@ -7,12 +7,17 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { Prisma } from '../generated/prisma/client';
 import { SnapshotKind } from '../generated/prisma/enums';
 import { PrismaService } from '../prisma/prisma.service';
 import { bySlug, ProjectionService } from '../projection/projection.service';
 import { isCatalogCapped } from '../source/animeav1.constants';
 import { AnimeDetailFlight } from '../source/anime-detail-flight';
 import { AnimeAv1Service } from '../source/animeav1.service';
+import type {
+  SourceAnimeSummary,
+  SourceCategory,
+} from '../source/source.types';
 import { CATALOG_PASS_KEY, isDegenerateCatalogPage } from './catalog.service';
 
 const LEASE_KEY = 'catalog-pass';
@@ -36,9 +41,75 @@ export function yearRanges(lastYear: number): Array<[number, number]> {
   return ranges;
 }
 
+/** What a listed anime is compared with before it is written. */
+const listedSelect = {
+  sourceId: true,
+  slug: true,
+  title: true,
+  synopsis: true,
+  posterUrl: true,
+  backdropUrl: true,
+  sourceUrl: true,
+  status: true,
+  availability: true,
+  notFoundCount: true,
+  mature: true,
+  startDate: true,
+  category: { select: { slug: true } },
+  genres: { select: { genre: { select: { slug: true } } } },
+} satisfies Prisma.AnimeSelect;
+type ListedAnime = Prisma.AnimeGetPayload<{ select: typeof listedSelect }>;
+
+/**
+ * Whether ProjectionService.upsertAnime would change this stored anime. Its
+ * lastSeenAt is left out: nothing reads it, and rewriting every anime each
+ * day only to move it is most of the pass's writes.
+ */
+export function listingChanged(
+  summary: SourceAnimeSummary,
+  stored: ListedAnime | undefined,
+) {
+  if (!stored) return true;
+  const genres = new Set(stored.genres.map(({ genre }) => genre.slug));
+  const listedGenres = new Set(summary.genres.map(({ slug }) => slug));
+  return (
+    stored.slug !== summary.slug ||
+    stored.title !== summary.title ||
+    stored.posterUrl !== summary.posterUrl ||
+    stored.backdropUrl !== summary.backdropUrl ||
+    stored.sourceUrl !== `https://animeav1.com/media/${summary.slug}` ||
+    stored.availability !== 'AVAILABLE' ||
+    stored.notFoundCount !== 0 ||
+    // A summary missing a field keeps the stored value.
+    (summary.synopsis !== null && summary.synopsis !== stored.synopsis) ||
+    (summary.mature !== null && summary.mature !== stored.mature) ||
+    (summary.status !== 'UNKNOWN' && summary.status !== stored.status) ||
+    (summary.category !== null &&
+      summary.category.slug !== stored.category?.slug) ||
+    (summary.startDate !== null &&
+      summary.startDate.getTime() !== stored.startDate?.getTime()) ||
+    (listedGenres.size > 0 &&
+      (listedGenres.size !== genres.size ||
+        [...listedGenres].some((slug) => !genres.has(slug))))
+  );
+}
+
+/** The categories or genres not stored as listed. */
+function changedTaxonomy(
+  listed: SourceCategory[],
+  stored: Array<{ sourceId: string; name: string; slug: string }>,
+) {
+  const bySlug = new Map(stored.map((entry) => [entry.slug, entry]));
+  return listed.filter(
+    ({ id, name, slug }) =>
+      bySlug.get(slug)?.sourceId !== id || bySlug.get(slug)?.name !== name,
+  );
+}
+
 /**
  * Once a day, walks the source catalog year by year, stores every listed
- * anime (new ones get their detail from DetailRefreshScheduler) and, only
+ * anime (new ones get their detail from DetailRefreshScheduler; unchanged
+ * ones are not rewritten) and, only
  * when it saw the whole catalog, asks the source about the stored anime it
  * no longer lists. A lease keeps it to one process.
  */
@@ -144,14 +215,29 @@ export class CatalogPassScheduler implements OnModuleInit, OnModuleDestroy {
         }
         pages = result.totalPages;
         if (!taxonomyStored) {
-          for (const category of result.categories)
+          const [categories, genres] = await Promise.all([
+            this.prisma.category.findMany(),
+            this.prisma.genre.findMany(),
+          ]);
+          for (const category of changedTaxonomy(result.categories, categories))
             await this.prisma.category.upsert(bySlug(category));
-          for (const genre of result.genres)
+          for (const genre of changedTaxonomy(result.genres, genres))
             await this.prisma.genre.upsert(bySlug(genre));
           taxonomyStored = true;
         }
+        const stored = new Map(
+          (
+            await this.prisma.anime.findMany({
+              where: {
+                sourceId: { in: result.results.map((entry) => entry.id) },
+              },
+              select: listedSelect,
+            })
+          ).map((anime) => [anime.sourceId, anime]),
+        );
         for (const entry of result.results) {
-          await this.projection.upsertAnime(entry);
+          if (listingChanged(entry, stored.get(entry.id)))
+            await this.projection.upsertAnime(entry);
           seen.add(entry.id);
         }
       }

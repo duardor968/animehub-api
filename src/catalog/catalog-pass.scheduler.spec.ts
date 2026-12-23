@@ -7,10 +7,11 @@ import {
   AnimeAv1NotFoundError,
   AnimeAv1Service,
 } from '../source/animeav1.service';
-import type { SourceCatalog } from '../source/source.types';
+import type { SourceAnimeSummary, SourceCatalog } from '../source/source.types';
 import {
   CATALOG_PASS_STARTUP_DELAY_MS,
   CatalogPassScheduler,
+  listingChanged,
   yearRanges,
 } from './catalog-pass.scheduler';
 import { CATALOG_PASS_KEY } from './catalog.service';
@@ -46,9 +47,29 @@ const page = (
   years: [1990, 2026],
 });
 
+/** How the pass stores listed(id) (see ProjectionService.upsertAnime). */
+type Stored = NonNullable<Parameters<typeof listingChanged>[1]>;
+const stored = (id: string): Stored => ({
+  sourceId: id,
+  slug: `anime-${id}`,
+  title: id,
+  synopsis: 'Kept',
+  posterUrl: '',
+  backdropUrl: '',
+  sourceUrl: `https://animeav1.com/media/anime-${id}`,
+  status: 'FINISHED',
+  availability: 'AVAILABLE',
+  notFoundCount: 0,
+  mature: false,
+  startDate: null,
+  category: null,
+  genres: [],
+});
+
 function harness(
   answer: (params: URLSearchParams) => Promise<SourceCatalog>,
   leased = true,
+  storedAnime: Stored[] = [],
 ) {
   const prisma = {
     homeRefreshLease: {
@@ -59,11 +80,29 @@ function harness(
         .mockResolvedValue({ count: 1 }),
     },
     anime: {
-      // Stored and available, but no longer listed.
-      findMany: vi.fn().mockResolvedValue([{ slug: 'anime-gone' }]),
+      findMany: vi.fn(
+        (query: { where: { sourceId: { in?: string[]; notIn?: string[] } } }) =>
+          Promise.resolve(
+            query.where.sourceId.in
+              ? storedAnime.filter((anime) =>
+                  query.where.sourceId.in!.includes(anime.sourceId),
+                )
+              : // Stored and available, but no longer listed.
+                [{ slug: 'anime-gone' }],
+          ),
+      ),
     },
-    category: { upsert: vi.fn() },
-    genre: { upsert: vi.fn() },
+    category: {
+      upsert: vi.fn(),
+      findMany: vi
+        .fn()
+        .mockResolvedValue(
+          storedAnime.length
+            ? [{ sourceId: '1', name: 'TV Anime', slug: 'tv-anime' }]
+            : [],
+        ),
+    },
+    genre: { upsert: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
   };
   const inFlight = { now: 0, max: 0 };
   const source = {
@@ -177,13 +216,114 @@ describe('catalog pass', () => {
 
       // The other ranges are still stored.
       expect(h.projection.upsertAnime).toHaveBeenCalled();
-      expect(h.prisma.anime.findMany).not.toHaveBeenCalled();
+      // No lookup of the stored anime the listing no longer shows.
+      expect(
+        h.prisma.anime.findMany.mock.calls.filter(
+          ([query]) => query.where.sourceId.notIn,
+        ),
+      ).toEqual([]);
       expect(h.source.getAnime).not.toHaveBeenCalled();
       expect(h.projection.markNotFound).not.toHaveBeenCalled();
       expect(h.projection.replaceSnapshot).not.toHaveBeenCalled();
       expect(Math.round(h.nextAttemptIn() / 1_000)).toBe(60 * 60);
     },
   );
+
+  it('writes nothing for anime and taxonomy listed as stored', async () => {
+    const entries = ['1', '2', '3'].map(listed);
+    const h = harness(
+      (params) =>
+        Promise.resolve(page(params.get('minYear') === '2024' ? entries : [])),
+      true,
+      [...entries.map(({ id }) => stored(id)), stored('gone')],
+    );
+    await h.run();
+
+    expect(h.projection.upsertAnime).not.toHaveBeenCalled();
+    expect(h.prisma.category.upsert).not.toHaveBeenCalled();
+    expect(h.prisma.genre.upsert).not.toHaveBeenCalled();
+    // Still recorded as seen: none of them is checked as unlisted.
+    expect(h.prisma.anime.findMany).toHaveBeenLastCalledWith({
+      where: {
+        availability: 'AVAILABLE',
+        sourceId: { notIn: ['1', '2', '3'] },
+      },
+      select: { slug: true },
+    });
+  });
+
+  it.each([
+    ['is not stored', {}, undefined],
+    ['has a new title', { title: 'New' }, {}],
+    ['has a new slug', { slug: 'moved' }, {}],
+    ['has a new poster', { posterUrl: 'https://cdn.test/new.jpg' }, {}],
+    ['has a new synopsis', { synopsis: 'New' }, {}],
+    ['has a new status', { status: 'AIRING' as const }, {}],
+    ['is now mature', { mature: true }, {}],
+    ['has a new start date', { startDate: new Date('2024-04-01') }, {}],
+    [
+      'has a new format',
+      { category: { id: '2', name: 'Película', slug: 'pelicula' } },
+      {},
+    ],
+    [
+      'has other genres',
+      { genres: [{ id: '1', name: 'Acción', slug: 'accion' }] },
+      { genres: [{ genre: { slug: 'comedia' } }] },
+    ],
+    [
+      'lost a genre',
+      { genres: [{ id: '1', name: 'Acción', slug: 'accion' }] },
+      {
+        genres: [{ genre: { slug: 'accion' } }, { genre: { slug: 'drama' } }],
+      },
+    ],
+    ['was unavailable', {}, { availability: 'UNAVAILABLE' as const }],
+    ['was not found once', {}, { notFoundCount: 1 }],
+  ])(
+    'writes a listed anime that %s',
+    (
+      _case,
+      change: Partial<SourceAnimeSummary>,
+      storedChange: Partial<Stored> | undefined,
+    ) => {
+      expect(
+        listingChanged(
+          { ...listed('1'), ...change },
+          storedChange && { ...stored('1'), ...storedChange },
+        ),
+      ).toBe(true);
+    },
+  );
+
+  it('keeps what a listing leaves out, and genre lists in any order', () => {
+    const genres = [
+      { id: '1', name: 'Acción', slug: 'accion' },
+      { id: '2', name: 'Drama', slug: 'drama' },
+    ];
+    expect(
+      listingChanged(
+        { ...listed('1'), genres: [...genres, genres[0]] },
+        {
+          ...stored('1'),
+          category: { slug: 'tv-anime' },
+          startDate: new Date('2024-04-01'),
+          genres: [{ genre: { slug: 'drama' } }, { genre: { slug: 'accion' } }],
+        },
+      ),
+    ).toBe(false);
+    expect(
+      listingChanged(
+        {
+          ...listed('1'),
+          startDate: new Date('2024-04-01T00:00:00.000Z'),
+          status: 'FINISHED',
+          synopsis: 'Kept',
+        },
+        { ...stored('1'), startDate: new Date('2024-04-01T00:00:00.000Z') },
+      ),
+    ).toBe(false);
+  });
 
   it('does nothing while another process holds the pass', async () => {
     const h = harness(() => Promise.resolve(page([])), false);
