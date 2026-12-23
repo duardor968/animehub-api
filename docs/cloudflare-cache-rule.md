@@ -96,6 +96,8 @@ curl -sI https://animehub-api.duardo.dev/api/v1/health/live | grep -iE 'cf-cache
 # DYNAMIC, private, no-store
 ```
 
-The rule does not purge on a new desktop release: `/desktop/releases/latest`
-is kept 5 minutes at the edge (`s-maxage=300`), which bounds how long a newly
-published release or a `paused` kill switch takes to reach every client.
+The rule does not purge on a new desktop release: a copy of
+`/desktop/releases/latest` is fresh for 5 minutes (`s-maxage=300`) and may be
+served for 5 more while it is renewed (`stale-while-revalidate=300`). A newly
+published release or a `paused` kill switch therefore reaches every client
+within 10 minutes; the first request after minute 5 renews the copy.

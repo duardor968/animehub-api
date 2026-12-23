@@ -70,7 +70,7 @@ export const PUBLIC_CACHE_CONTROL = {
   catalog: 'public, max-age=120, s-maxage=600, stale-while-revalidate=3600',
   search: 'public, max-age=120, s-maxage=900, stale-while-revalidate=1800',
   desktopRelease:
-    'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+    'public, max-age=300, s-maxage=300, stale-while-revalidate=300',
   sitemap: 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400',
 } as const;
 

@@ -510,6 +510,21 @@ describe('public HTTP caching', () => {
     expect(response.headers['cache-control']).toBe(API_CACHE_CONTROL);
   });
 
+  it('bounds a withdrawn desktop release to ten minutes after it was served', async () => {
+    const { headers } = await app.inject({
+      url: '/api/v1/desktop/releases/latest',
+    });
+    const seconds = (name: string) =>
+      Number(
+        new RegExp(`${name}=(\\d+)`).exec(
+          String(headers['cache-control']),
+        )?.[1],
+      );
+
+    expect(seconds('s-maxage')).toBe(300);
+    expect(seconds('stale-while-revalidate')).toBe(300);
+  });
+
   it('keeps no-store and no ETag on errors of public routes', async () => {
     const missing = await app.inject({ url: '/api/v1/anime/unknown' });
     const invalid = await app.inject({ url: '/api/v1/catalog?page=0' });
