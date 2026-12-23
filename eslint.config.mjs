@@ -33,4 +33,26 @@ export default defineConfig(
       'prettier/prettier': ['error', { endOfLine: 'auto' }],
     },
   },
+  {
+    // Every AnimeAV1 detail goes through AnimeDetailFlight. Any getAnime is
+    // refused but those of the API's own services, so a new name for the
+    // source client is refused too.
+    files: ['src/**/*.ts'],
+    ignores: ['src/source/anime-detail-flight.ts', 'src/**/*.spec.ts'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...[
+          "MemberExpression[property.name='getAnime']:not([object.property.name=/^(anime|sitemap)Service$/])",
+          "MemberExpression[property.value='getAnime']",
+          "ObjectPattern > Property[key.name='getAnime']",
+          "ObjectPattern > Property[key.value='getAnime']",
+        ].map((selector) => ({
+          selector,
+          message:
+            'Ask AnimeDetailFlight for an anime detail: it owns every request to AnimeAV1 for one.',
+        })),
+      ],
+    },
+  },
 );
