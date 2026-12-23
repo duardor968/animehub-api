@@ -531,6 +531,106 @@ describe('DesktopService sync & cache behavior', () => {
     expect(newerTag.data.minSupportedVersion).toBe('0.3.0');
   });
 
+  describe('a release paused by hand while it is being synced', () => {
+    const stored: DesktopRelease = {
+      channel: 'stable',
+      version: '0.5.0',
+      tag: 'v0.5.0',
+      publishedAt: new Date('2026-11-27T18:00:00Z'),
+      notes: 'old',
+      releaseUrl:
+        'https://github.com/duardor968/animehub-desktop/releases/tag/v0.5.0',
+      paused: false,
+      minSupportedVersion: null,
+      assets: {
+        windowsInstaller: null,
+        windowsPortable: null,
+        linuxAppImage: null,
+        linuxDeb: null,
+      },
+      manifests: { win64: null, linuxX64: null },
+      syncedAt: new Date('2026-11-27T18:01:00Z'),
+      updatedAt: new Date('2026-11-27T18:01:00Z'),
+    };
+
+    /** Someone writes to the row while GitHub answers. */
+    function pausedDuring(answer: () => Response) {
+      const h = createHarness({}, { ...stored });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => {
+          h.setRow({
+            ...h.getRow()!,
+            paused: true,
+            minSupportedVersion: '0.4.0',
+          });
+          return Promise.resolve(answer());
+        }),
+      );
+      return h;
+    }
+    const released = (tag: string, etag?: string) => () =>
+      new Response(
+        JSON.stringify(makeReleasePayload({ tag_name: tag, assets: [] })),
+        { headers: etag ? { etag } : {} },
+      );
+
+    it.each(['v0.5.0', 'v0.4.9'])(
+      'stays paused when GitHub answers %s',
+      async (tag) => {
+        const h = pausedDuring(released(tag));
+        await h.service.syncLatestRelease('stable');
+
+        expect(h.getRow()).toMatchObject({
+          paused: true,
+          minSupportedVersion: '0.4.0',
+        });
+        const { update } = h.prisma.desktopRelease.upsert.mock.calls[0][0];
+        expect(update).not.toHaveProperty('paused');
+        expect(update).not.toHaveProperty('minSupportedVersion');
+        expect((await h.service.getLatest('stable')).data.paused).toBe(true);
+      },
+    );
+
+    it('is released by a newer version, which keeps the minimum version', async () => {
+      const h = pausedDuring(released('v0.6.0'));
+      await h.service.syncLatestRelease('stable');
+
+      expect(h.getRow()).toMatchObject({
+        version: '0.6.0',
+        paused: false,
+        minSupportedVersion: '0.4.0',
+      });
+    });
+
+    it('is seen within a minute when GitHub has nothing new', async () => {
+      vi.useFakeTimers();
+      try {
+        const h = createHarness({}, { ...stored });
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(() => Promise.resolve(released('v0.5.0', 'W/"r"')())),
+        );
+        await h.service.syncLatestRelease('stable');
+        await vi.advanceTimersByTimeAsync(DESKTOP_RELEASE_CACHE_TTL_MS - 1);
+        vi.stubGlobal(
+          'fetch',
+          vi.fn(() => {
+            h.setRow({ ...h.getRow()!, paused: true });
+            return Promise.resolve(new Response(null, { status: 304 }));
+          }),
+        );
+        await h.service.syncLatestRelease('stable');
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect((await h.service.getLatest('stable')).data.paused).toBe(true);
+        expect(DESKTOP_RELEASE_CACHE_TTL_MS).toBe(60_000);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it('serves cached row on getLatest without calling GitHub', async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);

@@ -98,6 +98,9 @@ curl -sI https://animehub-api.duardo.dev/api/v1/health/live | grep -iE 'cf-cache
 
 The rule does not purge on a new desktop release: a copy of
 `/desktop/releases/latest` is fresh for 5 minutes (`s-maxage=300`) and may be
-served for 5 more while it is renewed (`stale-while-revalidate=300`). A newly
-published release or a `paused` kill switch therefore reaches every client
-within 10 minutes; the first request after minute 5 renews the copy.
+served for 5 more while it is renewed (`stale-while-revalidate=300`); the first
+request after minute 5 renews the copy. The API itself answers from memory for
+up to 1 minute after reading the database (`DESKTOP_RELEASE_CACHE_TTL_MS`). A
+`paused` kill switch set in the database therefore reaches every client within
+11 minutes, and so does a newly published release once the API has synced it
+(at once through the webhook, within 15 minutes without it).

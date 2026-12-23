@@ -24,7 +24,11 @@ import {
 
 export const DEFAULT_DESKTOP_GITHUB_REPO = 'duardor968/animehub-desktop';
 export const GITHUB_FETCH_TIMEOUT_MS = 15_000;
-export const DESKTOP_RELEASE_CACHE_TTL_MS = 5 * 60_000;
+/**
+ * How long the release read from the database answers from memory: at most one
+ * read by primary key a minute, and a `paused` set by hand is seen that soon.
+ */
+export const DESKTOP_RELEASE_CACHE_TTL_MS = 60_000;
 const GITHUB_USER_AGENT = 'animehub-api';
 const MAX_CHECKSUMS_BYTES = 256 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -371,9 +375,9 @@ export class DesktopService {
       if (fetched.etag) {
         this.githubReleaseEtags.set(etagKey, fetched.etag);
       }
-      const dto = this.toDto(existing);
-      this.releaseCache.set(channel, { dto, cachedAt: Date.now() });
-      return { data: dto };
+      // Not kept in memory: it was read before asking GitHub, and may have
+      // been paused since.
+      return { data: this.toDto(existing) };
     }
 
     const { release, etag } = fetched;
@@ -413,37 +417,23 @@ export class DesktopService {
         { tag, publishedAt },
         { tag: existing.tag, publishedAt: existing.publishedAt },
       );
-    const paused = existing ? (isNewer ? false : existing.paused) : false;
-    const minSupportedVersion = existing?.minSupportedVersion ?? null;
-    const now = new Date();
+    const synced = {
+      version,
+      tag,
+      publishedAt,
+      notes: release.body ?? '',
+      releaseUrl: release.html_url,
+      assets: assets as unknown as Prisma.InputJsonValue,
+      manifests: manifests as unknown as Prisma.InputJsonValue,
+      syncedAt: new Date(),
+    };
 
     const saved = await this.prisma.desktopRelease.upsert({
       where: { channel },
-      create: {
-        channel,
-        version,
-        tag,
-        publishedAt,
-        notes: release.body ?? '',
-        releaseUrl: release.html_url,
-        paused: false,
-        minSupportedVersion: null,
-        assets: assets as unknown as Prisma.InputJsonValue,
-        manifests: manifests as unknown as Prisma.InputJsonValue,
-        syncedAt: now,
-      },
-      update: {
-        version,
-        tag,
-        publishedAt,
-        notes: release.body ?? '',
-        releaseUrl: release.html_url,
-        paused,
-        minSupportedVersion,
-        assets: assets as unknown as Prisma.InputJsonValue,
-        manifests: manifests as unknown as Prisma.InputJsonValue,
-        syncedAt: now,
-      },
+      create: { channel, ...synced, paused: false, minSupportedVersion: null },
+      // Both are set by hand, maybe since `existing` was read: only a newer
+      // release lifts a pause, and nothing here moves the minimum version.
+      update: isNewer ? { ...synced, paused: false } : synced,
     });
 
     const hasIncompleteManifest =
