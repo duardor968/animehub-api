@@ -160,9 +160,11 @@ export class ProjectionService {
     });
 
     if (source.genres.length > 0) {
-      const genres = await Promise.all(
-        source.genres.map((genre) => client.genre.upsert(bySlug(genre))),
-      );
+      // One at a time: home publishes all of its anime through one connection.
+      const genres: { id: string }[] = [];
+      for (const genre of source.genres) {
+        genres.push(await client.genre.upsert(bySlug(genre)));
+      }
       // Only the difference is written: an unchanged set changes nothing.
       const replaceGenres = async (tx: Prisma.TransactionClient) => {
         await this.lockAnime(tx, [anime.id]);
